@@ -1,0 +1,390 @@
+//! Task state, pre-write snapshots and revert, persisted under `<data_dir>/tasks/<id>/`.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+pub type TaskId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Success,
+    VerifyFailed,
+    GaveUp,
+    Error,
+    Cancelled,
+    Interrupted,
+}
+
+impl TaskStatus {
+    pub fn is_finished(self) -> bool {
+        !matches!(self, TaskStatus::Queued | TaskStatus::Running)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Queued => "queued",
+            TaskStatus::Running => "running",
+            TaskStatus::Success => "success",
+            TaskStatus::VerifyFailed => "verify_failed",
+            TaskStatus::GaveUp => "gave_up",
+            TaskStatus::Error => "error",
+            TaskStatus::Cancelled => "cancelled",
+            TaskStatus::Interrupted => "interrupted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskState {
+    pub id: TaskId,
+    pub project_root: PathBuf,
+    pub task: String,
+    pub status: TaskStatus,
+    pub report: Option<String>,
+    pub pid: u32,
+    pub created_at: u64,
+}
+
+pub fn new_task_id() -> TaskId {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RevertReport {
+    pub restored: Vec<String>,
+    pub deleted: Vec<String>,
+    pub skipped_conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManifestEntry {
+    rel: String,
+    abs: PathBuf,
+    existed: bool,
+    snapshot: Option<String>,
+    final_hash: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Manifest {
+    finalized: bool,
+    entries: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskStore {
+    dir: PathBuf,
+}
+
+impl TaskStore {
+    pub fn new(data_dir: &Path) -> io::Result<Self> {
+        let dir = data_dir.join("tasks");
+        std::fs::create_dir_all(&dir)?;
+        Ok(TaskStore { dir })
+    }
+
+    fn task_dir(&self, id: &str) -> PathBuf {
+        self.dir.join(id)
+    }
+
+    pub fn save(&self, s: &TaskState) -> io::Result<()> {
+        let dir = self.task_dir(&s.id);
+        std::fs::create_dir_all(&dir)?;
+        write_json_atomic(&dir.join("state.json"), s)
+    }
+
+    pub fn load(&self, id: &str) -> io::Result<Option<TaskState>> {
+        if !is_safe_id(id) {
+            return Ok(None);
+        }
+        read_json(&self.task_dir(id).join("state.json"))
+    }
+
+    pub fn recorder(&self, id: &str, project_root: &Path) -> io::Result<TaskRecorder> {
+        let task_dir = self.task_dir(id);
+        std::fs::create_dir_all(task_dir.join("snapshots"))?;
+        let manifest = read_json(&task_dir.join("manifest.json"))?.unwrap_or_default();
+        Ok(TaskRecorder {
+            inner: Arc::new(Mutex::new(RecorderInner {
+                task_dir,
+                root: project_root.to_path_buf(),
+                manifest,
+            })),
+        })
+    }
+
+    pub fn revert(&self, id: &str, force: bool) -> io::Result<RevertReport> {
+        let mut report = RevertReport::default();
+        if !is_safe_id(id) {
+            return Ok(report);
+        }
+        let task_dir = self.task_dir(id);
+        let Some(manifest) = read_json::<Manifest>(&task_dir.join("manifest.json"))? else {
+            return Ok(report);
+        };
+        for e in &manifest.entries {
+            // Without finalize (interrupted task) there is no baseline to detect conflicts.
+            if !force && manifest.finalized && hash_file(&e.abs)? != e.final_hash {
+                report.skipped_conflicts.push(e.rel.clone());
+                continue;
+            }
+            match &e.snapshot {
+                Some(snap) if e.existed => {
+                    if let Some(parent) = e.abs.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(task_dir.join("snapshots").join(snap), &e.abs)?;
+                    report.restored.push(e.rel.clone());
+                }
+                _ => {
+                    if e.abs.exists() {
+                        std::fs::remove_file(&e.abs)?;
+                    }
+                    report.deleted.push(e.rel.clone());
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Task ids are generated hex strings; anything else must not become a path.
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn hash_file(path: &Path) -> io::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Records each file's original content before the task first writes it.
+#[derive(Debug, Clone)]
+pub struct TaskRecorder {
+    inner: Arc<Mutex<RecorderInner>>,
+}
+
+#[derive(Debug)]
+struct RecorderInner {
+    task_dir: PathBuf,
+    root: PathBuf,
+    manifest: Manifest,
+}
+
+impl TaskRecorder {
+    pub fn before_write(&self, abs: &Path) -> io::Result<()> {
+        let mut inner = self.inner.lock().expect("recorder lock");
+        if inner.manifest.entries.iter().any(|e| e.abs == abs) {
+            return Ok(());
+        }
+        let existed = abs.exists();
+        let snapshot = if existed {
+            let name = inner.manifest.entries.len().to_string();
+            std::fs::copy(abs, inner.task_dir.join("snapshots").join(&name))?;
+            Some(name)
+        } else {
+            None
+        };
+        let rel = abs
+            .strip_prefix(&inner.root)
+            .unwrap_or(abs)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        inner.manifest.entries.push(ManifestEntry {
+            rel,
+            abs: abs.to_path_buf(),
+            existed,
+            snapshot,
+            final_hash: None,
+        });
+        inner.save_manifest()
+    }
+
+    pub fn finalize(&self) -> io::Result<()> {
+        let mut inner = self.inner.lock().expect("recorder lock");
+        for e in inner.manifest.entries.iter_mut() {
+            e.final_hash = hash_file(&e.abs)?;
+        }
+        inner.manifest.finalized = true;
+        inner.save_manifest()
+    }
+
+    /// `(abs path, existed before the task, original bytes)` for every touched file.
+    pub fn touched(&self) -> Vec<(PathBuf, bool, Option<Vec<u8>>)> {
+        let inner = self.inner.lock().expect("recorder lock");
+        inner
+            .manifest
+            .entries
+            .iter()
+            .map(|e| {
+                let original = e
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| std::fs::read(inner.task_dir.join("snapshots").join(s)).ok());
+                (e.abs.clone(), e.existed, original)
+            })
+            .collect()
+    }
+}
+
+impl RecorderInner {
+    fn save_manifest(&self) -> io::Result<()> {
+        write_json_atomic(&self.task_dir.join("manifest.json"), &self.manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, tempfile::TempDir, TaskStore) {
+        let data = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(data.path()).unwrap();
+        (data, proj, store)
+    }
+
+    fn state(id: &str, root: &Path) -> TaskState {
+        TaskState {
+            id: id.into(),
+            project_root: root.into(),
+            task: "do it".into(),
+            status: TaskStatus::Running,
+            report: None,
+            pid: 7,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        let (_d, p, store) = setup();
+        let mut s = state("t1", p.path());
+        store.save(&s).unwrap();
+        s.status = TaskStatus::Success;
+        s.report = Some("ok".into());
+        store.save(&s).unwrap();
+        let back = store.load("t1").unwrap().unwrap();
+        assert_eq!(back.status, TaskStatus::Success);
+        assert_eq!(back.report.as_deref(), Some("ok"));
+        assert!(store.load("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn before_write_snapshots_once() {
+        let (_d, p, store) = setup();
+        let f = p.path().join("a.txt");
+        std::fs::write(&f, "original").unwrap();
+        let rec = store.recorder("t1", p.path()).unwrap();
+        rec.before_write(&f).unwrap();
+        std::fs::write(&f, "first edit").unwrap();
+        rec.before_write(&f).unwrap();
+        std::fs::write(&f, "second edit").unwrap();
+        rec.finalize().unwrap();
+        let r = store.revert("t1", false).unwrap();
+        assert_eq!(r.restored, vec!["a.txt".to_string()]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "original");
+    }
+
+    #[test]
+    fn revert_restores_and_deletes_new() {
+        let (_d, p, store) = setup();
+        let changed = p.path().join("a.txt");
+        let created = p.path().join("sub/new.txt");
+        std::fs::write(&changed, "before").unwrap();
+        let rec = store.recorder("t1", p.path()).unwrap();
+        rec.before_write(&changed).unwrap();
+        std::fs::write(&changed, "after").unwrap();
+        rec.before_write(&created).unwrap();
+        std::fs::create_dir_all(created.parent().unwrap()).unwrap();
+        std::fs::write(&created, "new").unwrap();
+        rec.finalize().unwrap();
+
+        let touched = rec.touched();
+        assert_eq!(touched.len(), 2);
+        assert_eq!(touched[0].2.as_deref(), Some(b"before".as_slice()));
+        assert!(!touched[1].1);
+
+        let r = store.revert("t1", false).unwrap();
+        assert_eq!(r.restored, vec!["a.txt".to_string()]);
+        assert_eq!(r.deleted, vec!["sub/new.txt".to_string()]);
+        assert_eq!(std::fs::read_to_string(&changed).unwrap(), "before");
+        assert!(!created.exists());
+    }
+
+    #[test]
+    fn revert_skips_files_changed_after_finalize() {
+        let (_d, p, store) = setup();
+        let f = p.path().join("a.txt");
+        std::fs::write(&f, "before").unwrap();
+        let rec = store.recorder("t1", p.path()).unwrap();
+        rec.before_write(&f).unwrap();
+        std::fs::write(&f, "task edit").unwrap();
+        rec.finalize().unwrap();
+        std::fs::write(&f, "someone else").unwrap();
+        let r = store.revert("t1", false).unwrap();
+        assert_eq!(r.skipped_conflicts, vec!["a.txt".to_string()]);
+        assert!(r.restored.is_empty());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "someone else");
+    }
+
+    #[test]
+    fn revert_force_overwrites_conflicts() {
+        let (_d, p, store) = setup();
+        let f = p.path().join("a.txt");
+        std::fs::write(&f, "before").unwrap();
+        let rec = store.recorder("t1", p.path()).unwrap();
+        rec.before_write(&f).unwrap();
+        std::fs::write(&f, "task edit").unwrap();
+        rec.finalize().unwrap();
+        std::fs::write(&f, "someone else").unwrap();
+        let r = store.revert("t1", true).unwrap();
+        assert_eq!(r.restored, vec!["a.txt".to_string()]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "before");
+    }
+
+    #[test]
+    fn revert_without_snapshots_is_empty() {
+        let (_d, p, store) = setup();
+        store.save(&state("t1", p.path())).unwrap();
+        assert_eq!(store.revert("t1", false).unwrap(), RevertReport::default());
+    }
+}
