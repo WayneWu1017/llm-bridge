@@ -1,0 +1,203 @@
+//! The delegation guidance section in CLAUDE.md / AGENTS.md, fenced by markers.
+
+pub const START: &str = "<!-- llm-bridge:start -->";
+pub const END: &str = "<!-- llm-bridge:end -->";
+
+const INCOMPLETE: &str =
+    "found an incomplete llm-bridge section; fix or remove the llm-bridge markers by hand";
+
+/// Instructions that make the cloud agent delegate on its own.
+pub fn guidance() -> String {
+    [
+        "## Local model delegation (llm-bridge)",
+        "",
+        "This project has the `llm-bridge` MCP server. It hands coding work to a local model so the cloud quota is spent on thinking, not typing.",
+        "",
+        "- **Delegate proactively** with `delegate_task` whenever a piece of work is clear and local: adding a function, writing or extending tests, changes that follow an existing pattern, small refactors, fixing a bug with a concrete error message. Do not wait to be asked.",
+        "- Write `task` with a clear definition of done, and list the files or symbols you already know in `files`.",
+        "- Keep for yourself: clarifying requirements, architecture and design decisions, large cross-cutting changes, judgment calls, and the final review.",
+        "- If the result says `status: running`, call `await_task` with the task id.",
+        "- The report is compact on purpose. Spot-check the listed files with `git diff` instead of re-reading everything.",
+        "- If the change is wrong, call `revert_task` or fix it yourself. On `verify_failed` or `gave_up`, read the error summary, then fix it or delegate again with a sharper task.",
+    ]
+    .join("\n")
+}
+
+/// The file's line ending: CRLF if it has any, else LF.
+fn eol_of(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn section(eol: &str) -> String {
+    format!("{START}{eol}{}{eol}{END}", guidance().replace('\n', eol))
+}
+
+/// Byte range of the one complete section, `None` when there are no markers.
+fn find_section(text: &str) -> Result<Option<(usize, usize)>, String> {
+    let starts = text.matches(START).count();
+    let ends = text.matches(END).count();
+    match (starts, ends) {
+        (0, 0) => Ok(None),
+        (1, 1) => {
+            let s = text.find(START).expect("counted");
+            let e = text.find(END).expect("counted");
+            if e < s {
+                return Err(INCOMPLETE.into());
+            }
+            Ok(Some((s, e + END.len())))
+        }
+        _ => Err(INCOMPLETE.into()),
+    }
+}
+
+/// Insert or refresh the section. Text outside the markers is never changed.
+///
+/// Appending records whether the file ended with a newline: if it did, the section
+/// is `eol + section + eol`; if not, `eol + eol + section` with no trailing newline.
+/// `remove_section` reads that back to restore the original bytes.
+pub fn upsert_section(existing: Option<&str>) -> Result<String, String> {
+    let Some(text) = existing.filter(|t| !t.is_empty()) else {
+        return Ok(format!("{}\n", section("\n")));
+    };
+    let eol = eol_of(text);
+    match find_section(text)? {
+        Some((s, e)) => Ok(format!("{}{}{}", &text[..s], section(eol), &text[e..])),
+        None if text.ends_with('\n') => Ok(format!("{text}{eol}{}{eol}", section(eol))),
+        None => Ok(format!("{text}{eol}{eol}{}", section(eol))),
+    }
+}
+
+/// Remove the section and the separator `upsert_section` added.
+/// `None` means nothing is left: delete the file.
+pub fn remove_section(existing: &str) -> Result<Option<String>, String> {
+    let Some((s, e)) = find_section(existing)? else {
+        return Ok(Some(existing.to_string()));
+    };
+    let eol = eol_of(existing);
+    let (before, after) = (&existing[..s], &existing[e..]);
+    let result = if after.is_empty() {
+        // Appended to a file without a final newline: drop both separators.
+        before
+            .strip_suffix(&format!("{eol}{eol}"))
+            .unwrap_or(before)
+            .to_string()
+    } else {
+        // Drop the newline after the section and the blank line before it.
+        let after = after.strip_prefix(eol).unwrap_or(after);
+        let before = before.strip_suffix(eol).unwrap_or(before);
+        format!("{before}{after}")
+    };
+    Ok((!result.trim().is_empty()).then_some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_creates_new() {
+        let out = upsert_section(None).unwrap();
+        assert!(out.starts_with(START));
+        assert!(out.ends_with(&format!("{END}\n")));
+        assert!(out.contains(&guidance()));
+    }
+
+    #[test]
+    fn upsert_appends_after_existing_text() {
+        let out = upsert_section(Some("# Proj\nhello")).unwrap();
+        assert!(
+            out.starts_with(&format!("# Proj\nhello\n\n{START}")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn upsert_replaces_existing_section_only() {
+        let text = format!("before\n\n{START}\nedited by hand\n{END}\nafter\n");
+        let out = upsert_section(Some(&text)).unwrap();
+        assert!(out.starts_with(&format!("before\n\n{START}\n")));
+        assert!(out.ends_with(&format!("{END}\nafter\n")));
+        assert!(!out.contains("edited by hand"));
+        assert!(out.contains(&guidance()));
+    }
+
+    #[test]
+    fn upsert_is_idempotent() {
+        for orig in [None, Some("# Proj\nhello\n"), Some("x")] {
+            let once = upsert_section(orig).unwrap();
+            assert_eq!(upsert_section(Some(&once)).unwrap(), once);
+        }
+    }
+
+    #[test]
+    fn upsert_crlf_file_stays_crlf() {
+        let out = upsert_section(Some("# Proj\r\nhello\r\n")).unwrap();
+        assert_eq!(
+            out.matches('\n').count(),
+            out.matches("\r\n").count(),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn incomplete_markers_are_error() {
+        let text = format!("a\n{START}\nb\n");
+        assert!(upsert_section(Some(&text)).is_err());
+        assert!(remove_section(&text).is_err());
+        let backwards = format!("{END}\nx\n{START}\n");
+        assert!(upsert_section(Some(&backwards)).is_err());
+        let twice = format!("{START}\n{END}\n{START}\n{END}\n");
+        assert!(upsert_section(Some(&twice)).is_err());
+    }
+
+    #[test]
+    fn upsert_then_remove_restores_bytes() {
+        for orig in [
+            "# Proj\nhello\n",
+            "# Proj\nhello",
+            "# Proj\r\nhello\r\n",
+            "# Proj\r\nhello",
+        ] {
+            let added = upsert_section(Some(orig)).unwrap();
+            assert_eq!(
+                remove_section(&added).unwrap().as_deref(),
+                Some(orig),
+                "{added:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_keeps_text_added_after_section() {
+        let added = upsert_section(Some("hello\n")).unwrap();
+        let with_more = format!("{added}more\n");
+        assert_eq!(
+            remove_section(&with_more).unwrap().as_deref(),
+            Some("hello\nmore\n")
+        );
+    }
+
+    #[test]
+    fn remove_only_section_is_none() {
+        assert_eq!(
+            remove_section(&upsert_section(None).unwrap()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn remove_without_markers_is_unchanged() {
+        assert_eq!(
+            remove_section("plain\n").unwrap().as_deref(),
+            Some("plain\n")
+        );
+    }
+
+    #[test]
+    fn guidance_mentions_tools() {
+        let g = guidance();
+        for word in ["delegate_task", "await_task", "revert_task", "git diff"] {
+            assert!(g.contains(word), "{word}");
+        }
+    }
+}

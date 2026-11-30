@@ -7,13 +7,103 @@ use llm_bridge::llm::LlmClient;
 use llm_bridge::manager::TaskManager;
 use llm_bridge::server::Bridge;
 use llm_bridge::store::TaskStore;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use llm_bridge::init::{self as setup, ALL_TARGETS, InitOptions};
 use rmcp::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
+/// MCP server that delegates coding tasks to a local LLM.
+/// Without a subcommand it runs as a stdio MCP server (that is how clients start it).
+#[derive(Parser)]
+#[command(name = "llm-bridge", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Set up llm-bridge for one project (Claude Code, Codex, Antigravity CLI). Never global.
+    Init {
+        /// Project directory (default: current directory; the git root above it is used).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Comma-separated clients: claude,codex,antigravity (default: all).
+        #[arg(long)]
+        target: Option<String>,
+        /// Verify command for .llm-bridge.toml (default: detected from the project).
+        #[arg(long)]
+        verify: Option<String>,
+        /// Also rewrite verify in an existing .llm-bridge.toml.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove everything `init` added to this project.
+    Uninit {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        None => serve(),
+        Some(Command::Init {
+            path,
+            target,
+            verify,
+            force,
+        }) => run_setup(true, path, target, verify, force),
+        Some(Command::Uninit { path, target }) => run_setup(false, path, target, None, false),
+    }
+}
+
+fn run_setup(
+    init: bool,
+    path: Option<PathBuf>,
+    target: Option<String>,
+    verify: Option<String>,
+    force: bool,
+) -> anyhow::Result<()> {
+    let targets = match target.as_deref() {
+        Some(t) => setup::parse_targets(t).map_err(anyhow::Error::msg)?,
+        None => ALL_TARGETS.to_vec(),
+    };
+    let opts = InitOptions {
+        path: match path {
+            Some(p) => p,
+            None => std::env::current_dir()?,
+        },
+        targets,
+        verify,
+        force,
+    };
+    let (result, verb) = if init {
+        (setup::run_init(&opts), "init")
+    } else {
+        (setup::run_uninit(&opts), "uninit")
+    };
+    match result {
+        Ok(outcome) => {
+            println!("{}", setup::render_outcome(&outcome, verb));
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("llm-bridge {verb}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     let config = Config::load()?;
     let data_dir = config::data_dir();
     let log_dir = data_dir.join("logs");
