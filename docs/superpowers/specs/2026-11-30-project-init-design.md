@@ -1,7 +1,7 @@
 # llm-bridge init / uninit — 單一專案一鍵設定
 
 日期：2026-11-30
-狀態：待核准
+狀態：已核准（2026-11-30）
 相關：`2026-11-30-local-llm-mcp-design.md`（llm-bridge 本體）
 
 ## 1. 目的
