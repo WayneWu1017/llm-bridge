@@ -42,7 +42,38 @@ verify = "cargo check && cargo test --quiet"
 
 驗證指令的優先順序：`delegate_task` 的 `verify` 參數 → `.llm-bridge.toml` → 不驗證（報告會標示 unverified）。
 
-## 接上 client
+## 單一專案一鍵設定（建議）
+
+不是每個專案都適合交給地端模型，所以 llm-bridge 一律逐專案啟用，**不寫任何全域設定**。在專案裡執行：
+
+```bash
+llm-bridge init                              # 設定 Claude Code、Codex、Antigravity CLI
+llm-bridge init --target claude,codex        # 只設定部分 client
+llm-bridge init --verify "make test"         # 指定驗證指令（預設依專案類型自動偵測）
+llm-bridge uninit                            # 移除 init 加過的所有東西
+```
+
+在子目錄執行也可以，會往上找到 git repo 的根目錄。寫入的檔案如下：
+
+| Client | 檔案 | 內容 |
+|---|---|---|
+| Claude Code | `.mcp.json` | 註冊 `llm-bridge` |
+| Claude Code | `.claude/settings.local.json` | 預設啟用這個 server，並允許它的工具直接呼叫（不進 git，只影響你自己） |
+| Claude Code | `CLAUDE.md` | 委派說明段落 |
+| Codex | `.codex/config.toml` | `[mcp_servers.llm-bridge]` |
+| Codex / Antigravity | `AGENTS.md` | 委派說明段落 |
+| Antigravity CLI | `.agents/plugins/llm-bridge/` | 工作區 plugin（`plugin.json` + `mcp_config.json`） |
+| 共用 | `.llm-bridge.toml` | `verify` 指令 |
+
+- **主動委派：** 說明段落會告訴雲端 agent，把明確、局部的實作工作主動交給 `delegate_task`，設計和審查留給自己做。段落用 `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->` 包住，重跑 `init` 只會更新這一段。
+- **不破壞既有內容：** 既有設定裡的其他 server、TOML 註解、說明檔原本的文字都會保留。任何一個檔案解析失敗，就整個中止，一個檔案都不寫。`uninit` 後專案會回到 init 前的狀態，只有一個例外：JSON 檔如果原本不是 2 格縮排，會被重新排版。
+- **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。
+- **Codex：** 要在 Codex 把這個專案設為 trusted，`.codex/config.toml` 才會生效。
+- **Antigravity CLI：** 實測過，在專案裡看得到 llm-bridge 的 5 個工具，專案外看不到。**Antigravity IDE** 是否也會讀 `.agents/plugins/` 還沒驗證。
+
+## 接上 client（全域，不建議）
+
+想讓每個專案都能用時，才用下面的全域設定方式。一般建議改用上面的 `llm-bridge init`。
 
 **Claude Code**
 
