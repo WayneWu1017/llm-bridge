@@ -1,0 +1,141 @@
+# llm-bridge
+
+讓雲端 coding agent（Claude Code、Codex、Antigravity）把寫 code 的工作委派給**地端模型**的 MCP server，目的是**省雲端額度**。
+
+```
+雲端 agent ──MCP(stdio)──▶ llm-bridge ──OpenAI API──▶ Strata（地端 Qwen）
+                              │
+                              ├─ 沙箱內的讀檔 / 搜尋 / 編輯工具（+ codegraph，選配）
+                              └─ 改完執行 verify 指令，失敗就讓地端模型自己修
+```
+
+雲端 agent 只要交代一句話，地端模型會自己找 context、直接改檔、跑驗證，最後回傳一份精簡報告：狀態、改了哪些檔、驗證結果、一段說明。雲端不用把 code 讀進來再寫出去。
+
+設計文件：[`docs/superpowers/specs/2026-11-30-local-llm-mcp-design.md`](docs/superpowers/specs/2026-11-30-local-llm-mcp-design.md)
+
+## 安裝
+
+需要 Rust stable（Windows 要有 MSVC Build Tools）。
+
+```bash
+cargo install --path .
+```
+
+執行檔會放在 `~/.cargo/bin/`（Windows 是 `%USERPROFILE%\.cargo\bin\llm-bridge.exe`）。
+
+## 設定
+
+不放設定檔就用預設值，預設會連 `http://127.0.0.1:47831/v1`、model `iq3_s`。
+
+| | Windows | Linux |
+|---|---|---|
+| 全域設定 | `%APPDATA%\llm-bridge\config\config.toml` | `~/.config/llm-bridge/config.toml` |
+| 任務紀錄、快照、log | `%LOCALAPPDATA%\llm-bridge\data\` | `~/.local/share/llm-bridge/` |
+
+全域設定的完整範例在 [`examples/config.toml`](examples/config.toml)。Linux 機器要連別台電腦上的 Strata 時，改 `base_url` 就好，例如 Tailscale 位址。
+
+每個專案可以在根目錄放一個 `.llm-bridge.toml`，設定驗證指令（範例：[`examples/llm-bridge.toml`](examples/llm-bridge.toml)）：
+
+```toml
+verify = "cargo check && cargo test --quiet"
+```
+
+驗證指令的優先順序：`delegate_task` 的 `verify` 參數 → `.llm-bridge.toml` → 不驗證（報告會標示 unverified）。
+
+## 接上 client
+
+**Claude Code**
+
+```bash
+# Windows
+claude mcp add --scope user llm-bridge -- "%USERPROFILE%\.cargo\bin\llm-bridge.exe"
+# Linux
+claude mcp add --scope user llm-bridge -- ~/.cargo/bin/llm-bridge
+```
+
+**Codex**：在 `~/.codex/config.toml` 加上
+
+```toml
+[mcp_servers.llm-bridge]
+command = 'C:\Users\<you>\.cargo\bin\llm-bridge.exe'   # Linux: "/home/<you>/.cargo/bin/llm-bridge"
+tool_timeout_sec = 120
+```
+
+**Antigravity**：在 MCP 設定（Manage MCP Servers → View raw config）的 `mcp_config.json` 加上
+
+```json
+{
+  "mcpServers": {
+    "llm-bridge": { "command": "C:\\Users\\<you>\\.cargo\\bin\\llm-bridge.exe" }
+  }
+}
+```
+
+## 提供給雲端 agent 的工具
+
+| 工具 | 用途 |
+|---|---|
+| `delegate_task` | 交辦任務，參數有 `project_root`、`task`，選填 `files`、`verify`、`wait_secs`。45 秒內完成就直接回傳報告，否則回傳 `status: running` 和 task id |
+| `await_task` | 繼續等一個任務，用長輪詢 |
+| `cancel_task` | 中止任務，已經做的修改會保留 |
+| `revert_task` | 還原任務改過的檔案。任務結束後又被別人改過的檔案會跳過，加 `force=true` 才覆蓋 |
+| `bridge_status` | 檢查 Strata 連不連得上，並列出執行中的任務 |
+
+報告範例：
+
+```
+task: 019ad3...
+status: success
+changed: src/lib.rs (+18 -3)
+verify: `cargo test --quiet` passed
+rounds: 9 tool calls, 1 verify attempts, 1m05s, local tokens 52.3k in / 2.4k out
+note: parse_percent now returns Result ...
+```
+
+## 地端模型能做的事
+
+- 唯讀：`read_file`、`list_dir`、`grep`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 不能碰。
+- 改檔：`edit_file`（精確 search/replace，`old_text` 必須只出現一次；保留 CRLF/LF 換行）、`create_file`。
+- **不能執行任何指令。** 只有 server 依設定執行 verify 指令；逾時會殺掉整個程序樹。
+- 每個任務的工具呼叫輪數、驗證次數、總時間都有上限。不論結果如何，修改都會保留，不自動 commit。
+
+## codegraph（選配）
+
+在專案裡執行 `codegraph init` 建好索引後，llm-bridge 會自動啟動 `codegraph serve --mcp`，讓地端模型多 6 個查詢工具：`codegraph_node`、`callers`、`callees`、`impact`、`search`、`explore`。這些工具用符號名稱精確查詢，地端模型不用整個檔案讀進來。沒有 `.codegraph/` 的專案會自動改用 `grep` 加 `read_file`。
+
+codegraph 執行檔會自動偵測：先找 PATH，再找 Windows 的 `%LOCALAPPDATA%\codegraph\current\bin\codegraph.cmd` 和 Linux 的 `~/.local/share/codegraph/current/bin/codegraph`。都找不到時，在全域設定的 `[codegraph] command` 填入完整路徑。
+
+## 多個 client 同時用
+
+每個 client session 會各自啟動一個 llm-bridge 程序。Strata 一次只處理一個請求，其他請求會排隊。多個任務同時跑時，請求會輪流處理，Strata 的 prefix cache 不會因此被洗掉（實測過）。同一個 session 內，同一個專案的任務會依序執行。
+
+## 疑難排解
+
+- 先呼叫 `bridge_status`，確認 Strata 連得上。
+- log 在資料目錄的 `logs/llm-bridge.log`。每個任務另外有一份 `logs/<task_id>.jsonl`，記錄每一輪的工具呼叫、token 數和 `cache_n`。
+- 想看更詳細的 log：設定環境變數 `LLM_BRIDGE_LOG=debug`。
+
+## 開發
+
+```bash
+cargo test                                  # 單元測試 + 端到端測試（用假的 Strata）
+cargo test codegraph -- --ignored           # 需要本機有安裝 codegraph
+cargo clippy --all-targets -- -D warnings
+```
+
+## 實測
+
+2026-11-30，Windows 11，Strata `iq3_s`（Qwen3.8-Flash-Next IQ3_S），測試專案有跑過 codegraph init。
+
+任務：「把 `parse_percent` 從 panic 改成回傳 `Result<u8, String>`，拒絕空字串、非數字和大於 100 的值，並為每種錯誤補測試；`cargo test` 通過才算完成」。
+
+| 項目 | 結果 |
+|---|---|
+| 結果 | `success`，`cargo test` 第一次驗證就通過 |
+| 耗時 | 1 分 01 秒，8 次模型呼叫、11 次工具呼叫 |
+| 雲端 agent 這邊 | 2 次 MCP 呼叫（`delegate_task` 加 1 次 `await_task`），收到約 1,000 字元的報告 |
+| 地端 token | 27.7k in / 3.4k out |
+| prefix cache | 第 2 輪起每輪都命中上一輪幾乎全部的 prompt（例如 `cache_n` 5189 / prompt 5400） |
+| codegraph | 模型用 `codegraph_callers` 確認沒有其他呼叫端 |
+
+產出：+52 −3 行，除了題目要求的三種錯誤，還多處理了負數和超大數字，並加上 4 個新測試。

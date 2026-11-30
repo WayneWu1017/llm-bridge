@@ -1,0 +1,17 @@
+# llm-bridge global config. Every key is optional; these are the defaults.
+# Windows: %APPDATA%\llm-bridge\config\config.toml
+# Linux:   ~/.config/llm-bridge/config.toml
+
+[llm]
+base_url = "http://127.0.0.1:47831/v1"   # Strata, or any OpenAI-compatible server
+model = "iq3_s"
+api_key = ""                              # sent as a Bearer token when not empty
+
+[limits]
+max_tool_rounds = 40        # tool calls per task before giving up
+max_verify_attempts = 3     # verify runs per task (failures are fed back to the model)
+task_timeout_secs = 1800    # whole task, including queueing behind other tasks
+request_timeout_secs = 600  # one request to the model, including Strata's queue
+
+[codegraph]
+command = ""   # "" = auto-detect, "off" = disable, or a full path to the codegraph launcher

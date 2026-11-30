@@ -1,0 +1,5 @@
+# Per-project settings: copy to <project root>/.llm-bridge.toml
+
+# Runs after the local model calls finish; failures are sent back to it to fix.
+# Windows runs this with `cmd /C`, Linux with `sh -c`, in the project root.
+verify = "cargo check && cargo test --quiet"
