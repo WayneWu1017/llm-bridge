@@ -147,8 +147,26 @@ enum Change {
 
 struct Planned {
     kind: Kind,
+    /// Real location (symlinks followed, checked to be inside the project).
+    path: PathBuf,
     old: Option<String>,
     change: Change,
+}
+
+/// Resolve each kind's file through the project sandbox. A symlink is followed (so a
+/// `CLAUDE.md -> AGENTS.md` link is written through, not replaced) and must stay inside
+/// the project. Two kinds that resolve to the same file are handled once.
+fn resolve_kinds(root: &Path, kinds: Vec<Kind>) -> Result<Vec<(Kind, PathBuf)>, String> {
+    let sb = crate::sandbox::Sandbox::new(root).map_err(|e| e.to_string())?;
+    let mut out: Vec<(Kind, PathBuf)> = Vec::new();
+    for kind in kinds {
+        let rel = kind.rel();
+        let path = sb.resolve_new(rel).map_err(|e| format!("{rel}: {e}"))?;
+        if !out.iter().any(|(_, p)| *p == path) {
+            out.push((kind, path));
+        }
+    }
+    Ok(out)
 }
 
 fn read_existing(path: &Path, rel: &str) -> Result<Option<String>, String> {
@@ -165,9 +183,9 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let verify = opts.verify.clone().or_else(|| detect::detect_verify(&root));
     let mut plan = Vec::new();
-    for kind in kinds_for(&opts.targets) {
+    for (kind, path) in resolve_kinds(&root, kinds_for(&opts.targets))? {
         let rel = kind.rel();
-        let old = read_existing(&root.join(rel), rel)?;
+        let old = read_existing(&path, rel)?;
         let o = old.as_deref();
         let new = match kind {
             Kind::McpJson => Some(edit_json::mcp_json_add(o)),
@@ -184,7 +202,12 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
             Some(r) => Change::Write(r.map_err(|e| format!("{rel}: {e}"))?),
             None => Change::Keep,
         };
-        plan.push(Planned { kind, old, change });
+        plan.push(Planned {
+            kind,
+            path,
+            old,
+            change,
+        });
     }
 
     let mut notes = Vec::new();
@@ -217,16 +240,20 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         );
     }
 
-    let files = apply(&root, plan)?;
+    let files = apply(plan)?;
     Ok(Outcome { root, files, notes })
 }
 
 pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let mut plan = Vec::new();
-    for kind in kinds_for(&opts.targets) {
+    let kinds: Vec<Kind> = kinds_for(&opts.targets)
+        .into_iter()
+        .filter(|k| !still_needed(*k, &root, &opts.targets))
+        .collect();
+    for (kind, path) in resolve_kinds(&root, kinds)? {
         let rel = kind.rel();
-        let Some(old) = read_existing(&root.join(rel), rel)? else {
+        let Some(old) = read_existing(&path, rel)? else {
             continue;
         };
         let after = match kind {
@@ -234,7 +261,10 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
             Kind::ClaudeSettings => edit_json::claude_settings_remove(&old),
             Kind::ClaudeMd | Kind::AgentsMd => markdown::remove_section(&old),
             Kind::CodexToml => edit_toml::codex_remove(&old),
-            Kind::AgPlugin | Kind::AgMcp | Kind::BridgeToml => Ok(None),
+            Kind::AgPlugin | Kind::AgMcp => Ok(None),
+            // Delete only a file init generated; a hand-written one is the user's.
+            Kind::BridgeToml if edit_toml::bridge_toml_is_generated(&old) => Ok(None),
+            Kind::BridgeToml => Ok(Some(old.clone())),
         }
         .map_err(|e| format!("{rel}: {e}"))?;
         let change = match after {
@@ -243,11 +273,12 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
         };
         plan.push(Planned {
             kind,
+            path,
             old: Some(old),
             change,
         });
     }
-    let files = apply(&root, plan)?;
+    let files = apply(plan)?;
     for dir in OWNED_DIRS {
         // remove_dir only succeeds on an empty directory.
         let _ = std::fs::remove_dir(root.join(dir));
@@ -257,6 +288,36 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
         files,
         notes: Vec::new(),
     })
+}
+
+/// Shared files stay while a target that is not being removed still uses them.
+fn still_needed(kind: Kind, root: &Path, removing: &[Target]) -> bool {
+    let users: &[Target] = match kind {
+        Kind::AgentsMd => &[Target::Codex, Target::Antigravity],
+        Kind::BridgeToml => &ALL_TARGETS,
+        _ => return false,
+    };
+    users
+        .iter()
+        .any(|t| !removing.contains(t) && is_installed(*t, root))
+}
+
+/// Whether a target's own registration is present in the project.
+fn is_installed(target: Target, root: &Path) -> bool {
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+    match target {
+        Target::Claude => read(".mcp.json")
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|v| v["mcpServers"].get(edit_json::SERVER).is_some()),
+        Target::Codex => read(".codex/config.toml")
+            .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
+            .is_some_and(|d| {
+                d.get("mcp_servers")
+                    .and_then(|m| m.get(edit_json::SERVER))
+                    .is_some()
+            }),
+        Target::Antigravity => root.join(Kind::AgPlugin.rel()).is_file(),
+    }
 }
 
 fn final_has_verify(plan: &[Planned]) -> bool {
@@ -275,11 +336,11 @@ fn final_has_verify(plan: &[Planned]) -> bool {
 }
 
 /// Everything was computed already; only now touch the disk.
-fn apply(root: &Path, plan: Vec<Planned>) -> Result<Vec<FileResult>, String> {
+fn apply(plan: Vec<Planned>) -> Result<Vec<FileResult>, String> {
     let mut results = Vec::new();
     for p in plan {
         let rel = p.kind.rel();
-        let path = root.join(rel);
+        let path = p.path;
         let action = match p.change {
             Change::Keep => Action::Unchanged,
             Change::Write(text) if p.old.as_deref() == Some(text.as_str()) => Action::Unchanged,
@@ -548,6 +609,86 @@ mod tests {
         let text = render_outcome(&o, "init");
         assert!(text.contains("created   .mcp.json"), "{text}");
         assert!(text.contains("next steps:"), "{text}");
+    }
+
+    #[test]
+    fn uninit_keeps_preexisting_bridge_toml() {
+        let d = repo();
+        std::fs::write(d.path().join(".llm-bridge.toml"), "verify = \"make\"\n").unwrap();
+        run_init(&opts(d.path())).unwrap();
+        run_uninit(&opts(d.path())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(".llm-bridge.toml")).unwrap(),
+            "verify = \"make\"\n"
+        );
+    }
+
+    #[test]
+    fn uninit_subset_keeps_shared_files() {
+        let d = repo();
+        run_init(&opts(d.path())).unwrap();
+        let mut o = opts(d.path());
+        o.targets = vec![Target::Codex];
+        run_uninit(&o).unwrap();
+        assert!(!d.path().join(".codex/config.toml").exists());
+        // Antigravity still reads AGENTS.md; every client still uses .llm-bridge.toml.
+        assert!(d.path().join("AGENTS.md").is_file());
+        assert!(d.path().join(".llm-bridge.toml").is_file());
+        // Removing the last users of the shared files removes them too.
+        o.targets = vec![Target::Claude, Target::Antigravity];
+        run_uninit(&o).unwrap();
+        assert!(
+            snapshot(d.path()).is_empty(),
+            "{:?}",
+            snapshot(d.path()).keys()
+        );
+    }
+
+    fn try_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let r = if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        if r.is_err() {
+            eprintln!("skipping: cannot create symlinks here");
+        }
+        r.is_ok()
+    }
+
+    #[test]
+    fn symlinked_claude_md_is_written_through() {
+        let d = repo();
+        std::fs::write(d.path().join("AGENTS.md"), "# Rules\n").unwrap();
+        if !try_symlink(&d.path().join("AGENTS.md"), &d.path().join("CLAUDE.md")) {
+            return;
+        }
+        let before = snapshot(d.path());
+        run_init(&opts(d.path())).unwrap();
+        let meta = std::fs::symlink_metadata(d.path().join("CLAUDE.md")).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "CLAUDE.md must stay a symlink"
+        );
+        let agents = std::fs::read_to_string(d.path().join("AGENTS.md")).unwrap();
+        assert_eq!(agents.matches(markdown::START).count(), 1, "{agents}");
+        run_uninit(&opts(d.path())).unwrap();
+        assert_eq!(snapshot(d.path()), before);
+    }
+
+    #[test]
+    fn config_dir_symlink_outside_root_is_refused() {
+        let d = repo();
+        let outside = tempfile::tempdir().unwrap();
+        if !try_symlink(outside.path(), &d.path().join(".claude")) {
+            return;
+        }
+        let err = run_init(&opts(d.path())).unwrap_err();
+        assert!(err.contains(".claude"), "{err}");
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
     }
 
     #[test]

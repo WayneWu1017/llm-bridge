@@ -23,13 +23,14 @@ pub fn codex_add(existing: Option<&str>) -> Result<String, String> {
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_mut()
         .ok_or("\"mcp_servers.llm-bridge\" is not a table")?;
-    if ours.get("command").and_then(|c| c.as_str()) != Some(SERVER) {
+    // A command the user set (e.g. an absolute path) is kept.
+    if !ours.contains_key("command") {
         ours.insert("command", value(SERVER));
     }
     if !ours.contains_key("tool_timeout_sec") {
         ours.insert("tool_timeout_sec", value(120));
     }
-    Ok(doc.to_string())
+    Ok(keep_eol(existing.unwrap_or(""), doc.to_string()))
 }
 
 /// Remove our table. `None` means the file would be empty: delete it.
@@ -41,7 +42,7 @@ pub fn codex_remove(existing: &str) -> Result<Option<String>, String> {
             doc.remove("mcp_servers");
         }
     }
-    let out = doc.to_string();
+    let out = keep_eol(existing, doc.to_string());
     Ok((!out.trim().is_empty()).then_some(out))
 }
 
@@ -68,11 +69,31 @@ pub fn bridge_toml(
                         return Ok(None);
                     }
                     doc.insert("verify", value(v));
-                    Ok(Some(doc.to_string()))
+                    Ok(Some(keep_eol(text, doc.to_string())))
                 }
                 _ => Ok(None),
             }
         }
+    }
+}
+
+/// True when `text` is exactly what `init` would have created (so `uninit` may delete it).
+pub fn bridge_toml_is_generated(text: &str) -> bool {
+    let verify = parse(text)
+        .ok()
+        .and_then(|d| d.get("verify").and_then(|v| v.as_str()).map(String::from));
+    bridge_toml(None, verify.as_deref(), false)
+        .ok()
+        .flatten()
+        .is_some_and(|generated| generated == text)
+}
+
+/// toml_edit writes LF for what it adds; a CRLF file stays CRLF.
+fn keep_eol(original: &str, out: String) -> String {
+    if original.contains("\r\n") {
+        out.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        out
     }
 }
 
@@ -152,6 +173,27 @@ mod tests {
     #[test]
     fn codex_remove_only_ours_is_none() {
         assert_eq!(codex_remove(&codex_add(None).unwrap()).unwrap(), None);
+    }
+
+    #[test]
+    fn codex_crlf_is_preserved_and_restored() {
+        let orig = "# c\r\nmodel = \"x\"\r\n";
+        let added = codex_add(Some(orig)).unwrap();
+        assert_eq!(
+            added.matches('\n').count(),
+            added.matches("\r\n").count(),
+            "{added:?}"
+        );
+        assert_eq!(codex_remove(&added).unwrap().as_deref(), Some(orig));
+    }
+
+    #[test]
+    fn codex_add_keeps_user_command() {
+        let out = codex_add(Some(
+            "[mcp_servers.llm-bridge]\ncommand = \"/opt/bin/llm-bridge\"\n",
+        ))
+        .unwrap();
+        assert!(out.contains("/opt/bin/llm-bridge"), "{out}");
     }
 
     #[test]

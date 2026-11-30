@@ -66,7 +66,10 @@ pub fn mcp_json_add(existing: Option<&str>) -> Result<String, String> {
     let mut root = parse_object(existing)?;
     let servers = object_entry(&mut root, "mcpServers")?;
     let entry = object_entry(servers, SERVER)?;
-    entry.insert("command".into(), Value::String(SERVER.into()));
+    // A command the user set (e.g. an absolute path) is kept.
+    entry
+        .entry("command".to_string())
+        .or_insert_with(|| Value::String(SERVER.into()));
     entry
         .entry("args".to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -142,6 +145,18 @@ mod tests {
         assert_eq!(v["mcpServers"]["a"]["command"], "x");
         assert_eq!(v["z"], 1);
         assert!(out.find("mcpServers").unwrap() < out.find("\"z\"").unwrap());
+    }
+
+    #[test]
+    fn mcp_add_keeps_user_command() {
+        let out = mcp_json_add(Some(
+            r#"{"mcpServers":{"llm-bridge":{"command":"C:\\tools\\llm-bridge.exe"}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            parse(&out)["mcpServers"]["llm-bridge"]["command"],
+            "C:\\tools\\llm-bridge.exe"
+        );
     }
 
     #[test]
