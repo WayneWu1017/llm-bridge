@@ -218,6 +218,7 @@ impl Bridge {
 }
 
 #[tool_handler(
+    router = self.tool_router,
     name = "llm-bridge",
     instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nIf the result says status: running, call await_task with the task id.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
 )]
