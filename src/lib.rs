@@ -1,3 +1,4 @@
+pub mod codegraph;
 pub mod config;
 pub mod llm;
 pub mod sandbox;
