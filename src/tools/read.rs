@@ -1,0 +1,149 @@
+//! read_file and list_dir.
+
+use super::{MAX_READ_LINES, ToolError, looks_binary, truncate_output};
+use crate::sandbox::Sandbox;
+
+/// File contents with 1-based line numbers, at most [`MAX_READ_LINES`] lines per call.
+pub fn read_file(
+    sb: &Sandbox,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String, ToolError> {
+    let abs = sb.resolve(path)?;
+    if abs.is_dir() {
+        return Err(ToolError::Invalid(format!(
+            "'{path}' is a directory; use list_dir"
+        )));
+    }
+    let bytes = std::fs::read(&abs)?;
+    if looks_binary(&bytes) {
+        return Err(ToolError::Binary(path.to_string()));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = start_line.unwrap_or(1).max(1);
+    if total > 0 && start > total {
+        return Err(ToolError::Invalid(format!(
+            "start_line {start} is past the end of '{path}' ({total} lines)"
+        )));
+    }
+    let max_end = start + MAX_READ_LINES - 1;
+    let end = end_line.unwrap_or(max_end).min(max_end).min(total);
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate().take(end).skip(start - 1) {
+        out.push_str(&format!("{:>5}│{}\n", i + 1, line.trim_end_matches('\r')));
+    }
+    if start > 1 || end < total {
+        out.push_str(&format!(
+            "[showing lines {start}-{end} of {total}; use start_line to read more]\n"
+        ));
+    }
+    Ok(truncate_output(out))
+}
+
+/// One level of a directory, honoring .gitignore. Directories end with `/`.
+pub fn list_dir(sb: &Sandbox, path: &str) -> Result<String, ToolError> {
+    let abs = sb.resolve(path)?;
+    if !abs.is_dir() {
+        return Err(ToolError::Invalid(format!("'{path}' is not a directory")));
+    }
+    let mut names = Vec::new();
+    let walker = ignore::WalkBuilder::new(&abs)
+        .max_depth(Some(1))
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    for entry in walker {
+        let entry = entry.map_err(|e| ToolError::Invalid(e.to_string()))?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    names.sort();
+    if names.is_empty() {
+        return Ok("(empty directory)".into());
+    }
+    Ok(truncate_output(names.join("\n")))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A git project with `.gitignore` = `target/`.
+    pub(crate) fn project() -> (tempfile::TempDir, Sandbox) {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        std::fs::write(d.path().join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::create_dir_all(d.path().join("target")).unwrap();
+        let sb = Sandbox::new(d.path()).unwrap();
+        (d, sb)
+    }
+
+    #[test]
+    fn read_file_numbers_lines() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.txt"), "one\ntwo\nthree\n").unwrap();
+        let out = read_file(&sb, "src/a.txt", None, None).unwrap();
+        assert!(out.contains("    1│one"));
+        assert!(out.contains("    3│three"));
+    }
+
+    #[test]
+    fn read_file_range() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.txt"), "one\ntwo\nthree\n").unwrap();
+        let out = read_file(&sb, "src/a.txt", Some(2), Some(2)).unwrap();
+        assert!(out.contains("    2│two"));
+        assert!(!out.contains("one"));
+        assert!(!out.contains("three"));
+    }
+
+    #[test]
+    fn read_file_caps_at_400_lines() {
+        let (d, sb) = project();
+        let text: String = (1..=1000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(d.path().join("src/big.txt"), text).unwrap();
+        let out = read_file(&sb, "src/big.txt", None, None).unwrap();
+        assert!(out.contains("  400│line 400"));
+        assert!(!out.contains("line 401"));
+        assert!(out.contains("of 1000"));
+    }
+
+    #[test]
+    fn read_file_rejects_binary() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/b.bin"), b"ab\0cd").unwrap();
+        assert!(matches!(
+            read_file(&sb, "src/b.bin", None, None),
+            Err(ToolError::Binary(_))
+        ));
+    }
+
+    #[test]
+    fn read_file_lossy_non_utf8() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/l.txt"), b"caf\xe9\n").unwrap();
+        let out = read_file(&sb, "src/l.txt", None, None).unwrap();
+        assert!(out.contains("caf\u{FFFD}"));
+    }
+
+    #[test]
+    fn list_dir_respects_gitignore() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("README.md"), "x").unwrap();
+        let out = list_dir(&sb, ".").unwrap();
+        assert!(out.contains("src/"));
+        assert!(out.contains("README.md"));
+        assert!(!out.contains("target"));
+        assert!(!out.contains(".git/"));
+    }
+}
