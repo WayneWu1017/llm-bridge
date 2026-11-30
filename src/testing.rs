@@ -1,0 +1,148 @@
+//! Test helpers: a scripted chat backend that replays canned model turns.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use crate::llm::{
+    ChatBackend, ChatFuture, ChatMessage, ChatOutcome, FunctionCall, LlmError, ToolCall, ToolDef,
+};
+
+static CALL_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// One assistant turn that calls a single tool.
+pub fn tool_turn(name: &str, args: serde_json::Value) -> Result<ChatOutcome, LlmError> {
+    raw_tool_turn(name, &args.to_string())
+}
+
+/// Like [`tool_turn`] but with the arguments string passed through untouched.
+pub fn raw_tool_turn(name: &str, args: &str) -> Result<ChatOutcome, LlmError> {
+    let id = format!("call_{}", CALL_ID.fetch_add(1, Ordering::Relaxed));
+    Ok(ChatOutcome {
+        message: ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id,
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: args.into(),
+                },
+            }]),
+            tool_call_id: None,
+        },
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        cache_n: Some(90),
+    })
+}
+
+/// One assistant turn with several parallel tool calls, in the given order.
+pub fn multi_tool_turn(calls: &[(&str, serde_json::Value)]) -> Result<ChatOutcome, LlmError> {
+    let tool_calls = calls
+        .iter()
+        .map(|(name, args)| ToolCall {
+            id: format!("call_{}", CALL_ID.fetch_add(1, Ordering::Relaxed)),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: (*name).into(),
+                arguments: args.to_string(),
+            },
+        })
+        .collect();
+    Ok(ChatOutcome {
+        message: ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        },
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        cache_n: Some(90),
+    })
+}
+
+/// A backend whose every call panics (to test task supervision).
+pub struct PanickingBackend;
+
+impl ChatBackend for PanickingBackend {
+    fn chat<'a>(&'a self, _m: &'a [ChatMessage], _t: &'a [ToolDef]) -> ChatFuture<'a> {
+        Box::pin(async { panic!("backend exploded") })
+    }
+}
+
+/// An assistant turn with text and no tool calls.
+pub fn text_turn(text: &str) -> Result<ChatOutcome, LlmError> {
+    Ok(ChatOutcome {
+        message: ChatMessage {
+            role: "assistant".into(),
+            content: Some(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        cache_n: None,
+    })
+}
+
+#[derive(Default)]
+pub struct ScriptedBackend {
+    script: Mutex<VecDeque<Result<ChatOutcome, LlmError>>>,
+    /// Every request's message list, in call order.
+    pub requests: Mutex<Vec<Vec<ChatMessage>>>,
+    /// Sleep before answering each call.
+    pub delay: Duration,
+    active: AtomicUsize,
+    /// Highest number of calls that were in flight at the same time.
+    pub max_active: AtomicUsize,
+}
+
+impl ScriptedBackend {
+    pub fn new(script: Vec<Result<ChatOutcome, LlmError>>) -> Self {
+        ScriptedBackend {
+            script: Mutex::new(script.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    pub fn requests(&self) -> Vec<Vec<ChatMessage>> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl ChatBackend for ScriptedBackend {
+    fn chat<'a>(&'a self, messages: &'a [ChatMessage], _tools: &'a [ToolDef]) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            self.requests.lock().unwrap().push(messages.to_vec());
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            self.script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(LlmError::BadResponse("script exhausted".into())))
+        })
+    }
+}
+
+/// A git project in a temp dir with `src/a.txt` = "hello\n".
+pub fn git_project() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join(".git")).unwrap();
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    std::fs::write(d.path().join("src/a.txt"), "hello\n").unwrap();
+    d
+}

@@ -1,0 +1,143 @@
+//! Regex search that respects .gitignore and skips binary files.
+
+use grep_regex::RegexMatcher;
+use grep_searcher::{BinaryDetection, SearcherBuilder, sinks};
+
+use super::{ToolError, looks_binary, truncate_output};
+use crate::sandbox::Sandbox;
+
+pub const MAX_GREP_MATCHES: usize = 100;
+
+/// Lines matching `pattern` as `rel/path:line: text`, at most [`MAX_GREP_MATCHES`].
+pub fn grep(
+    sb: &Sandbox,
+    pattern: &str,
+    path: Option<&str>,
+    glob: Option<&str>,
+) -> Result<String, ToolError> {
+    let matcher = RegexMatcher::new_line_matcher(pattern)
+        .map_err(|e| ToolError::Invalid(format!("invalid regex: {e}")))?;
+    let start = sb.resolve(path.unwrap_or("."))?;
+    let mut walk = ignore::WalkBuilder::new(&start);
+    walk.hidden(false).filter_entry(|e| e.file_name() != ".git");
+    if let Some(g) = glob {
+        let mut ob = ignore::overrides::OverrideBuilder::new(&start);
+        ob.add(g)
+            .map_err(|e| ToolError::Invalid(format!("invalid glob: {e}")))?;
+        let ov = ob
+            .build()
+            .map_err(|e| ToolError::Invalid(format!("invalid glob: {e}")))?;
+        walk.overrides(ov);
+    }
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(b'\0'))
+        .line_number(true)
+        .build();
+
+    let mut hits: Vec<String> = Vec::new();
+    let mut more = false;
+    for entry in walk.build() {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let rel = sb.relative(entry.path());
+        let mut file_hits = Vec::new();
+        let _ = searcher.search_path(
+            &matcher,
+            entry.path(),
+            sinks::Lossy(|lnum, line| {
+                file_hits.push(format!("{rel}:{lnum}: {}", line.trim_end()));
+                Ok(true)
+            }),
+        );
+        // quit-on-NUL can still report hits that appear before the NUL byte.
+        if file_hits.is_empty() || is_binary_file(entry.path()) {
+            continue;
+        }
+        for h in file_hits {
+            if hits.len() == MAX_GREP_MATCHES {
+                more = true;
+                break;
+            }
+            hits.push(h);
+        }
+        if more {
+            break;
+        }
+    }
+    if hits.is_empty() {
+        return Ok(format!("no matches for /{pattern}/"));
+    }
+    let mut out = hits.join("\n");
+    if more {
+        out.push_str(&format!(
+            "\n[showing first {MAX_GREP_MATCHES}; more matches exist, narrow with path or glob]"
+        ));
+    }
+    Ok(truncate_output(out))
+}
+
+fn is_binary_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 8192];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut buf))
+        .map(|n| looks_binary(&buf[..n]))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::read::tests::project;
+
+    #[test]
+    fn grep_finds_matches_and_skips_ignored() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+        std::fs::write(d.path().join("target/a.rs"), "fn alpha() {}\n").unwrap();
+        let out = grep(&sb, "alpha", None, None).unwrap();
+        assert!(out.contains("src/a.rs:1: fn alpha() {}"));
+        assert!(!out.contains("target"));
+    }
+
+    #[test]
+    fn grep_glob_filters_files() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.rs"), "needle\n").unwrap();
+        std::fs::write(d.path().join("src/b.txt"), "needle\n").unwrap();
+        let out = grep(&sb, "needle", None, Some("*.rs")).unwrap();
+        assert!(out.contains("src/a.rs"));
+        assert!(!out.contains("src/b.txt"));
+    }
+
+    #[test]
+    fn grep_caps_results() {
+        let (d, sb) = project();
+        let text: String = (0..200).map(|i| format!("hit {i}\n")).collect();
+        std::fs::write(d.path().join("src/many.txt"), text).unwrap();
+        let out = grep(&sb, "hit", None, None).unwrap();
+        assert_eq!(out.lines().filter(|l| l.starts_with("src/")).count(), 100);
+        assert!(out.contains("more matches"));
+    }
+
+    #[test]
+    fn grep_skips_binary() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/b.bin"), b"needle\0\x01\x02").unwrap();
+        std::fs::write(d.path().join("src/t.txt"), "needle\n").unwrap();
+        let out = grep(&sb, "needle", None, None).unwrap();
+        assert!(out.contains("src/t.txt"));
+        assert!(!out.contains("b.bin"));
+    }
+
+    #[test]
+    fn grep_bad_regex_is_invalid() {
+        let (_d, sb) = project();
+        assert!(matches!(
+            grep(&sb, "(", None, None),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}

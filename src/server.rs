@@ -1,0 +1,242 @@
+//! The MCP surface the cloud agent sees: delegate / await / cancel / revert / status.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::schemars::{self, JsonSchema};
+use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use serde::Deserialize;
+
+use crate::llm::LlmClient;
+use crate::manager::{DelegateRequest, TaskManager};
+use crate::store::TaskState;
+
+pub const DEFAULT_WAIT_SECS: u64 = 45;
+pub const MAX_WAIT_SECS: u64 = 50;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DelegateParams {
+    /// Absolute path of the git repository to work in.
+    pub project_root: String,
+    /// What to change, with a clear definition of done.
+    pub task: String,
+    /// Files or symbols the local model should look at first.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// Build/test command to verify the change; overrides the project's .llm-bridge.toml.
+    #[serde(default)]
+    pub verify: Option<String>,
+    /// Seconds to wait for the result before returning "running" (default 45).
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AwaitParams {
+    /// Task id from delegate_task.
+    pub task_id: String,
+    /// Seconds to wait before returning "running" again (default 45).
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskIdParams {
+    /// Task id from delegate_task.
+    pub task_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RevertParams {
+    /// Task id from delegate_task.
+    pub task_id: String,
+    /// Also overwrite files that were changed after the task ended (default false).
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EmptyParams {}
+
+#[derive(Clone)]
+pub struct Bridge {
+    manager: TaskManager,
+    llm: LlmClient,
+    tool_router: ToolRouter<Self>,
+}
+
+fn ok(text: impl Into<String>) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+fn fail(text: impl Into<String>) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
+}
+
+fn state_text(s: &TaskState) -> String {
+    if s.status.is_finished() {
+        s.report
+            .clone()
+            .unwrap_or_else(|| format!("task: {}\nstatus: {}", s.id, s.status.as_str()))
+    } else {
+        format!(
+            "task: {}\nstatus: {}\nCall await_task with this task id to keep waiting.",
+            s.id,
+            s.status.as_str()
+        )
+    }
+}
+
+#[tool_router]
+impl Bridge {
+    pub fn new(manager: TaskManager, llm: LlmClient) -> Self {
+        Bridge {
+            manager,
+            llm,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Delegate a coding task to the local model. It reads the repo, edits files directly, runs the verify command and returns a compact report (status, changed files, verify result, note). Returns 'running' with a task id if not done within wait_secs."
+    )]
+    async fn delegate_task(
+        &self,
+        Parameters(p): Parameters<DelegateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = DelegateRequest {
+            project_root: PathBuf::from(&p.project_root),
+            task: p.task,
+            files: p.files.unwrap_or_default(),
+            verify: p.verify,
+        };
+        let id = match self.manager.delegate(req).await {
+            Ok(id) => id,
+            Err(e) => return fail(e),
+        };
+        self.wait_text(&id, p.wait_secs).await
+    }
+
+    #[tool(description = "Keep waiting for a delegated task; returns its report when done.")]
+    async fn await_task(
+        &self,
+        Parameters(p): Parameters<AwaitParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.wait_text(&p.task_id, p.wait_secs).await
+    }
+
+    #[tool(description = "Stop a running delegated task. Changes made so far are kept.")]
+    async fn cancel_task(
+        &self,
+        Parameters(p): Parameters<TaskIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match self.manager.cancel(&p.task_id) {
+            Ok(()) => ok(format!("task: {}\ncancel requested", p.task_id)),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Undo a finished task's file changes. Files changed by someone else after the task ended are skipped unless force is true."
+    )]
+    async fn revert_task(
+        &self,
+        Parameters(p): Parameters<RevertParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match self.manager.revert(&p.task_id, p.force.unwrap_or(false)) {
+            Ok(r) => {
+                let list = |v: &[String]| {
+                    if v.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        v.join(", ")
+                    }
+                };
+                ok(format!(
+                    "restored: {}\ndeleted: {}\nskipped (changed since task ended; use force=true to overwrite): {}",
+                    list(&r.restored),
+                    list(&r.deleted),
+                    list(&r.skipped_conflicts)
+                ))
+            }
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(
+        description = "Check whether the local model server is reachable and list running tasks."
+    )]
+    async fn bridge_status(
+        &self,
+        Parameters(_): Parameters<EmptyParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let models = tokio::time::timeout(Duration::from_secs(5), self.llm.list_models()).await;
+        let reach = match models {
+            Ok(Ok(m)) => format!("reachable: yes\nmodels: {}", m.join(", ")),
+            Ok(Err(e)) => format!("reachable: no ({e})"),
+            Err(_) => "reachable: no (no answer within 5s)".to_string(),
+        };
+        let active = self.manager.active();
+        let tasks = if active.is_empty() {
+            "active tasks: (none)".to_string()
+        } else {
+            let lines: Vec<String> = active
+                .iter()
+                .map(|s| {
+                    format!(
+                        "- {} [{}] {}",
+                        s.id,
+                        s.status.as_str(),
+                        s.task.chars().take(80).collect::<String>()
+                    )
+                })
+                .collect();
+            format!("active tasks:\n{}", lines.join("\n"))
+        };
+        ok(format!(
+            "local model: {}\n{reach}\n{tasks}",
+            self.llm.base_url()
+        ))
+    }
+
+    async fn wait_text(
+        &self,
+        id: &str,
+        wait_secs: Option<u64>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match self.manager.wait(id, effective_wait(wait_secs)).await {
+            Ok(state) => ok(state_text(&state)),
+            Err(e) => fail(e),
+        }
+    }
+}
+
+#[tool_handler(
+    router = self.tool_router,
+    name = "llm-bridge",
+    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nIf the result says status: running, call await_task with the task id.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
+)]
+impl ServerHandler for Bridge {}
+
+/// Long-poll seconds actually used. Capped so a call never outlives a client's
+/// tool timeout (Codex defaults to about 60s).
+pub fn effective_wait(wait_secs: Option<u64>) -> u64 {
+    wait_secs.unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_is_defaulted_and_capped() {
+        assert_eq!(effective_wait(None), DEFAULT_WAIT_SECS);
+        assert_eq!(effective_wait(Some(0)), 0);
+        assert_eq!(effective_wait(Some(30)), 30);
+        assert_eq!(effective_wait(Some(600)), MAX_WAIT_SECS);
+        const { assert!(MAX_WAIT_SECS < 60) };
+    }
+}

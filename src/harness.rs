@@ -1,0 +1,737 @@
+//! One task's tool-calling loop: model ⇄ sandboxed tools, then verify, then a report.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::codegraph::{self, CodegraphClient};
+use crate::config::Limits;
+use crate::llm::{ChatBackend, ChatMessage, ToolDef};
+use crate::prompt::{system_prompt, task_message};
+use crate::report::{RunStats, compute_changes, render};
+use crate::sandbox::Sandbox;
+use crate::store::{TaskId, TaskRecorder, TaskStatus, TaskStore};
+use crate::tools::grep::grep;
+use crate::tools::read::{list_dir, read_file};
+use crate::tools::truncate_output;
+use crate::tools::write::{create_file, edit_file};
+use crate::verify::{VerifyResult, run_verify_cancellable};
+
+pub const NUDGE: &str = "Use tools to continue, or call finish when done.";
+
+#[derive(Debug, Clone)]
+pub struct TaskInput {
+    pub id: TaskId,
+    pub project_root: PathBuf,
+    pub task: String,
+    pub files: Vec<String>,
+    pub verify: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessOutcome {
+    pub status: TaskStatus,
+    pub report: String,
+}
+
+/// Definitions of the built-in file tools plus `finish`.
+pub fn local_tool_defs() -> Vec<ToolDef> {
+    let def = |name: &str, description: &str, parameters: serde_json::Value| ToolDef {
+        name: name.into(),
+        description: description.into(),
+        parameters,
+    };
+    vec![
+        def(
+            "read_file",
+            "Read a text file with line numbers (max 400 lines per call).",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Path relative to the repository root"},
+                "start_line": {"type": "integer", "description": "First line to show (1-based)"},
+                "end_line": {"type": "integer", "description": "Last line to show (inclusive)"}
+            }, "required": ["path"]}),
+        ),
+        def(
+            "list_dir",
+            "List one directory level (respects .gitignore). Directories end with /.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Directory relative to the root; default ."}
+            }}),
+        ),
+        def(
+            "grep",
+            "Search file contents with a regex (respects .gitignore). Returns path:line: text.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Regular expression"},
+                "path": {"type": "string", "description": "Limit to this file or directory"},
+                "glob": {"type": "string", "description": "Only files matching this glob, e.g. *.rs"}
+            }, "required": ["pattern"]}),
+        ),
+        def(
+            "edit_file",
+            "Replace old_text with new_text in a file. old_text must match exactly one place.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string", "description": "Exact current text, copied without line numbers"},
+                "new_text": {"type": "string", "description": "Replacement text"}
+            }, "required": ["path", "old_text", "new_text"]}),
+        ),
+        def(
+            "create_file",
+            "Create a new file (fails if it already exists).",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            }, "required": ["path", "content"]}),
+        ),
+        def(
+            "finish",
+            "Call when the task is complete. The project's verify command may run afterwards.",
+            json!({"type": "object", "properties": {
+                "summary": {"type": "string", "description": "2-4 sentences: what changed and what to double-check"}
+            }, "required": ["summary"]}),
+        ),
+    ]
+}
+
+pub async fn run_task(
+    backend: &dyn ChatBackend,
+    input: TaskInput,
+    limits: &Limits,
+    codegraph: Option<Arc<CodegraphClient>>,
+    store: &TaskStore,
+    log_path: &Path,
+    cancel: CancellationToken,
+) -> HarnessOutcome {
+    let sb = match Sandbox::new(&input.project_root) {
+        Ok(sb) => sb,
+        Err(e) => {
+            return HarnessOutcome {
+                status: TaskStatus::Error,
+                report: format!("task: {}\nstatus: error\nnote: {e}", input.id),
+            };
+        }
+    };
+    let rec = match store.recorder(&input.id, sb.root()) {
+        Ok(r) => r,
+        Err(e) => {
+            return HarnessOutcome {
+                status: TaskStatus::Error,
+                report: format!(
+                    "task: {}\nstatus: error\nnote: cannot record task state: {e}",
+                    input.id
+                ),
+            };
+        }
+    };
+    let mut run = Run {
+        sb,
+        rec,
+        codegraph,
+        log_path: log_path.to_path_buf(),
+        stats: RunStats::default(),
+        last_verify: None,
+        note: String::new(),
+    };
+    let started = Instant::now();
+    let status = run.drive(backend, &input, limits, &cancel, started).await;
+    run.stats.elapsed = started.elapsed();
+    let _ = run.rec.finalize();
+    let changes = compute_changes(&run.sb, &run.rec.touched());
+    let report = render(
+        &input.id,
+        status,
+        &changes,
+        run.last_verify.as_ref(),
+        input.verify.as_deref(),
+        &run.stats,
+        &run.note,
+    );
+    HarnessOutcome { status, report }
+}
+
+struct Run {
+    sb: Sandbox,
+    rec: TaskRecorder,
+    codegraph: Option<Arc<CodegraphClient>>,
+    log_path: PathBuf,
+    stats: RunStats,
+    last_verify: Option<VerifyResult>,
+    note: String,
+}
+
+impl Run {
+    async fn drive(
+        &mut self,
+        backend: &dyn ChatBackend,
+        input: &TaskInput,
+        limits: &Limits,
+        cancel: &CancellationToken,
+        started: Instant,
+    ) -> TaskStatus {
+        let mut tools = local_tool_defs();
+        if self.codegraph.is_some() {
+            tools.extend(codegraph::tool_defs());
+        }
+        let mut messages = vec![
+            ChatMessage::system(system_prompt(self.codegraph.is_some())),
+            ChatMessage::user(task_message(&input.task, &input.files)),
+        ];
+        let budget = Duration::from_secs(limits.task_timeout_secs);
+
+        for round in 0.. {
+            if cancel.is_cancelled() {
+                return TaskStatus::Cancelled;
+            }
+            if self.stats.tool_calls >= limits.max_tool_rounds {
+                self.note = format!(
+                    "stopped after {} tool calls without finishing",
+                    self.stats.tool_calls
+                );
+                return TaskStatus::GaveUp;
+            }
+            if started.elapsed() >= budget {
+                self.note = format!("stopped after the {}s task time limit", budget.as_secs());
+                return TaskStatus::GaveUp;
+            }
+            let request_len = messages.len();
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => return TaskStatus::Cancelled,
+                r = backend.chat(&messages, &tools) => r,
+            };
+            let outcome = match outcome {
+                Ok(o) => o,
+                Err(e) => {
+                    self.note = e.to_string();
+                    return TaskStatus::Error;
+                }
+            };
+            self.stats.prompt_tokens += outcome.prompt_tokens;
+            self.stats.completion_tokens += outcome.completion_tokens;
+            let calls = outcome.message.tool_calls.clone().unwrap_or_default();
+            messages.push(outcome.message);
+
+            let mut logged = Vec::new();
+            if calls.is_empty() {
+                self.stats.tool_calls += 1;
+                messages.push(ChatMessage::user(NUDGE));
+            }
+            let mut finished = None;
+            // `finish` runs after the other calls of the same batch, so their edits are verified.
+            let ordered = calls
+                .iter()
+                .filter(|c| c.function.name != "finish")
+                .chain(calls.iter().filter(|c| c.function.name == "finish"));
+            for call in ordered {
+                self.stats.tool_calls += 1;
+                let result = if call.function.name == "finish" {
+                    match self
+                        .finish(&call.function.arguments, input, limits, started, cancel)
+                        .await
+                    {
+                        FinishOutcome::Done(status) => {
+                            finished = Some(status);
+                            String::from("finished")
+                        }
+                        FinishOutcome::Retry(feedback) => feedback,
+                    }
+                } else {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return TaskStatus::Cancelled,
+                        r = self.dispatch(&call.function.name, &call.function.arguments) => r,
+                    }
+                };
+                logged.push(json!({
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                    "result": result.chars().take(500).collect::<String>(),
+                }));
+                if finished.is_some() {
+                    break;
+                }
+                messages.push(ChatMessage::tool_result(&call.id, result));
+            }
+            self.log(json!({
+                "round": round,
+                "request_messages": request_len,
+                "tool_calls": logged,
+                "cache_n": outcome.cache_n,
+                "prompt_tokens": outcome.prompt_tokens,
+                "completion_tokens": outcome.completion_tokens,
+            }));
+            if let Some(status) = finished {
+                return status;
+            }
+        }
+        unreachable!("loop exits by return")
+    }
+
+    async fn finish(
+        &mut self,
+        raw_args: &str,
+        input: &TaskInput,
+        limits: &Limits,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> FinishOutcome {
+        self.note = serde_json::from_str::<serde_json::Value>(raw_args)
+            .ok()
+            .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(String::from))
+            .unwrap_or_default();
+        let Some(cmd) = input.verify.as_deref() else {
+            return FinishOutcome::Done(TaskStatus::Success);
+        };
+        let remaining = Duration::from_secs(limits.task_timeout_secs)
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(10));
+        let result = run_verify_cancellable(cmd, self.sb.root(), remaining, cancel).await;
+        if cancel.is_cancelled() {
+            return FinishOutcome::Done(TaskStatus::Cancelled);
+        }
+        self.stats.verify_attempts += 1;
+        let passed = result.passed;
+        let feedback = format!(
+            "Verification `{cmd}` failed. Fix the problem, then call finish again.\n{}",
+            result.tail
+        );
+        self.last_verify = Some(result);
+        if passed {
+            FinishOutcome::Done(TaskStatus::Success)
+        } else if self.stats.verify_attempts >= limits.max_verify_attempts {
+            FinishOutcome::Done(TaskStatus::VerifyFailed)
+        } else {
+            FinishOutcome::Retry(truncate_output(feedback))
+        }
+    }
+
+    /// Run one non-finish tool; every failure becomes an `Error: …` string for the model.
+    async fn dispatch(&mut self, name: &str, raw_args: &str) -> String {
+        let args: serde_json::Value = match serde_json::from_str(raw_args) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(_) => return "Error: arguments must be a JSON object".into(),
+            Err(e) => return format!("Error: arguments are not valid JSON ({e})"),
+        };
+        let result = match name {
+            "read_file" => arg(&args, "path").and_then(|p| {
+                read_file(
+                    &self.sb,
+                    p,
+                    opt_usize(&args, "start_line"),
+                    opt_usize(&args, "end_line"),
+                )
+                .map_err(|e| e.to_string())
+            }),
+            "list_dir" => {
+                list_dir(&self.sb, opt_str(&args, "path").unwrap_or(".")).map_err(|e| e.to_string())
+            }
+            "grep" => arg(&args, "pattern").and_then(|pat| {
+                grep(
+                    &self.sb,
+                    pat,
+                    opt_str(&args, "path"),
+                    opt_str(&args, "glob"),
+                )
+                .map_err(|e| e.to_string())
+            }),
+            "edit_file" => (|| {
+                let (p, old, new) = (
+                    arg(&args, "path")?,
+                    arg(&args, "old_text")?,
+                    arg(&args, "new_text")?,
+                );
+                edit_file(&self.sb, &self.rec, p, old, new).map_err(|e| e.to_string())
+            })(),
+            "create_file" => (|| {
+                let (p, content) = (arg(&args, "path")?, arg(&args, "content")?);
+                create_file(&self.sb, &self.rec, p, content).map_err(|e| e.to_string())
+            })(),
+            other if codegraph::is_codegraph_tool(other) => match &self.codegraph {
+                Some(cg) => cg.call(other, args.clone()).await,
+                None => Err(format!("unknown tool '{other}'")),
+            },
+            other => Err(format!(
+                "unknown tool '{other}'; available: read_file, list_dir, grep, edit_file, create_file, finish"
+            )),
+        };
+        match result {
+            Ok(text) => truncate_output(text),
+            Err(e) => truncate_output(format!("Error: {e}")),
+        }
+    }
+
+    fn log(&self, entry: serde_json::Value) {
+        use std::io::Write;
+        if let Some(parent) = self.log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            let _ = writeln!(f, "{entry}");
+        }
+    }
+}
+
+enum FinishOutcome {
+    Done(TaskStatus),
+    Retry(String),
+}
+
+fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing required string argument '{key}'"))
+}
+
+fn opt_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn opt_usize(args: &serde_json::Value, key: &str) -> Option<usize> {
+    args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{ChatOutcome, LlmError};
+    use crate::testing::{ScriptedBackend, git_project, raw_tool_turn, text_turn, tool_turn};
+    use serde_json::json;
+
+    struct Env {
+        proj: tempfile::TempDir,
+        _data: tempfile::TempDir,
+        store: TaskStore,
+        log: PathBuf,
+    }
+
+    fn env() -> Env {
+        let proj = git_project();
+        let data = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(data.path()).unwrap();
+        let log = data.path().join("t1.jsonl");
+        Env {
+            proj,
+            _data: data,
+            store,
+            log,
+        }
+    }
+
+    fn input(e: &Env, verify: Option<&str>) -> TaskInput {
+        TaskInput {
+            id: "t1".into(),
+            project_root: e.proj.path().into(),
+            task: "change hello to bye".into(),
+            files: vec!["src/a.txt".into()],
+            verify: verify.map(String::from),
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            max_tool_rounds: 40,
+            max_verify_attempts: 3,
+            task_timeout_secs: 60,
+            request_timeout_secs: 60,
+        }
+    }
+
+    async fn run(
+        e: &Env,
+        backend: &ScriptedBackend,
+        verify: Option<&str>,
+        limits: Limits,
+    ) -> HarnessOutcome {
+        run_task(
+            backend,
+            input(e, verify),
+            &limits,
+            None,
+            &e.store,
+            &e.log,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    fn edit_then_finish() -> Vec<Result<ChatOutcome, LlmError>> {
+        vec![
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("finish", json!({"summary": "Replaced hello with bye."})),
+        ]
+    }
+
+    fn tool_results(msgs: &[crate::llm::ChatMessage]) -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn happy_path_edit_then_finish() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let out = run(&e, &b, Some("exit 0"), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+            "bye\n"
+        );
+        assert!(out.report.contains("changed: src/a.txt (+1 -1)"));
+        assert!(out.report.contains("verify: `exit 0` passed"));
+        assert!(out.report.contains("note: Replaced hello with bye."));
+        // The first request carries the system prompt and the task with file hints.
+        let first = &b.requests()[0];
+        assert_eq!(first[0].role, "system");
+        assert!(first[1].content.as_deref().unwrap().contains("- src/a.txt"));
+    }
+
+    #[tokio::test]
+    async fn history_is_append_only() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        run(&e, &b, None, limits()).await;
+        let reqs = b.requests();
+        assert_eq!(reqs.len(), 3);
+        for pair in reqs.windows(2) {
+            let (prev, next) = (&pair[0], &pair[1]);
+            assert!(next.len() > prev.len());
+            assert_eq!(&next[..prev.len()], &prev[..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_arguments_are_returned_as_error() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            raw_tool_turn("read_file", "{not json"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        let results = tool_results(&b.requests()[1]);
+        assert!(results[0].starts_with("Error:"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_required_argument_is_error() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("read_file", json!({})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        run(&e, &b, None, limits()).await;
+        let results = tool_results(&b.requests()[1]);
+        assert!(results[0].contains("path"), "{results:?}");
+        assert!(results[0].starts_with("Error:"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_returned_as_error() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("run_shell", json!({"cmd": "rm -rf /"})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        let results = tool_results(&b.requests()[1]);
+        assert!(results[0].contains("unknown tool"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn text_reply_gets_nudged() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            text_turn("I think I am done?"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        run(&e, &b, None, limits()).await;
+        let second = &b.requests()[1];
+        assert_eq!(second.last().unwrap().role, "user");
+        assert_eq!(second.last().unwrap().content.as_deref(), Some(NUDGE));
+    }
+
+    #[tokio::test]
+    async fn verify_failure_feeds_back_then_succeeds() {
+        let e = env();
+        let verify = if cfg!(windows) {
+            "if exist ok.marker (exit 0) else (echo compile error E0308& echo.> ok.marker& exit 1)"
+        } else {
+            "test -f ok.marker || { echo compile error E0308; touch ok.marker; exit 1; }"
+        };
+        let b = ScriptedBackend::new(vec![
+            tool_turn("finish", json!({"summary": "first try"})),
+            tool_turn("finish", json!({"summary": "fixed"})),
+        ]);
+        let out = run(&e, &b, Some(verify), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        assert!(out.report.contains("2 verify attempts"));
+        let results = tool_results(&b.requests()[1]);
+        assert!(results[0].contains("E0308"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn verify_exhausted_is_verify_failed() {
+        let e = env();
+        let mut script = edit_then_finish();
+        script.push(tool_turn("finish", json!({"summary": "again"})));
+        let b = ScriptedBackend::new(script);
+        let mut l = limits();
+        l.max_verify_attempts = 2;
+        let out = run(&e, &b, Some("exit 1"), l).await;
+        assert_eq!(out.status, TaskStatus::VerifyFailed, "{}", out.report);
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+            "bye\n",
+            "changes are kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn round_limit_gives_up() {
+        let e = env();
+        let script = (0..10)
+            .map(|_| tool_turn("read_file", json!({"path": "src/a.txt"})))
+            .collect();
+        let b = ScriptedBackend::new(script);
+        let mut l = limits();
+        l.max_tool_rounds = 3;
+        let out = run(&e, &b, None, l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert_eq!(b.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn llm_error_is_error_status() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![Err(LlmError::Unreachable(
+            "http://127.0.0.1:47831/v1".into(),
+        ))]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Error);
+        assert!(out.report.contains("http://127.0.0.1:47831/v1"));
+    }
+
+    #[tokio::test]
+    async fn non_git_project_is_error() {
+        let e = env();
+        std::fs::remove_dir(e.proj.path().join(".git")).unwrap();
+        let b = ScriptedBackend::new(vec![]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Error);
+        assert!(out.report.contains("git"));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_loop() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = run_task(
+            &b,
+            input(&e, None),
+            &limits(),
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled);
+        assert!(b.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_verify() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "done"}))]);
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let out = run_task(
+            &b,
+            input(&e, Some(slow)),
+            &limits(),
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled, "{}", out.report);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_in_same_batch_runs_after_other_calls() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![crate::testing::multi_tool_turn(&[
+            ("finish", json!({"summary": "done"})),
+            (
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+        ])]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+            "bye\n"
+        );
+        assert!(out.report.contains("changed: src/a.txt"));
+    }
+
+    #[tokio::test]
+    async fn log_file_written() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        run(&e, &b, None, limits()).await;
+        let log = std::fs::read_to_string(&e.log).unwrap();
+        assert_eq!(log.lines().count(), 3);
+        let first: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(first["cache_n"], 90);
+        assert_eq!(first["tool_calls"][0]["name"], "read_file");
+    }
+
+    #[test]
+    fn local_tools_are_defined() {
+        let names: Vec<String> = local_tool_defs().into_iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            [
+                "read_file",
+                "list_dir",
+                "grep",
+                "edit_file",
+                "create_file",
+                "finish"
+            ]
+        );
+    }
+}
