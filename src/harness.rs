@@ -18,7 +18,7 @@ use crate::tools::grep::grep;
 use crate::tools::read::{list_dir, read_file};
 use crate::tools::truncate_output;
 use crate::tools::write::{create_file, edit_file};
-use crate::verify::{VerifyResult, run_verify};
+use crate::verify::{VerifyResult, run_verify_cancellable};
 
 pub const NUDGE: &str = "Use tools to continue, or call finish when done.";
 
@@ -220,11 +220,16 @@ impl Run {
                 messages.push(ChatMessage::user(NUDGE));
             }
             let mut finished = None;
-            for call in &calls {
+            // `finish` runs after the other calls of the same batch, so their edits are verified.
+            let ordered = calls
+                .iter()
+                .filter(|c| c.function.name != "finish")
+                .chain(calls.iter().filter(|c| c.function.name == "finish"));
+            for call in ordered {
                 self.stats.tool_calls += 1;
                 let result = if call.function.name == "finish" {
                     match self
-                        .finish(&call.function.arguments, input, limits, started)
+                        .finish(&call.function.arguments, input, limits, started, cancel)
                         .await
                     {
                         FinishOutcome::Done(status) => {
@@ -234,8 +239,10 @@ impl Run {
                         FinishOutcome::Retry(feedback) => feedback,
                     }
                 } else {
-                    self.dispatch(&call.function.name, &call.function.arguments)
-                        .await
+                    tokio::select! {
+                        _ = cancel.cancelled() => return TaskStatus::Cancelled,
+                        r = self.dispatch(&call.function.name, &call.function.arguments) => r,
+                    }
                 };
                 logged.push(json!({
                     "name": call.function.name,
@@ -268,6 +275,7 @@ impl Run {
         input: &TaskInput,
         limits: &Limits,
         started: Instant,
+        cancel: &CancellationToken,
     ) -> FinishOutcome {
         self.note = serde_json::from_str::<serde_json::Value>(raw_args)
             .ok()
@@ -279,7 +287,10 @@ impl Run {
         let remaining = Duration::from_secs(limits.task_timeout_secs)
             .saturating_sub(started.elapsed())
             .max(Duration::from_secs(10));
-        let result = run_verify(cmd, self.sb.root(), remaining).await;
+        let result = run_verify_cancellable(cmd, self.sb.root(), remaining, cancel).await;
+        if cancel.is_cancelled() {
+            return FinishOutcome::Done(TaskStatus::Cancelled);
+        }
         self.stats.verify_attempts += 1;
         let passed = result.passed;
         let feedback = format!(
@@ -641,6 +652,59 @@ mod tests {
         .await;
         assert_eq!(out.status, TaskStatus::Cancelled);
         assert!(b.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_verify() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "done"}))]);
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let out = run_task(
+            &b,
+            input(&e, Some(slow)),
+            &limits(),
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled, "{}", out.report);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_in_same_batch_runs_after_other_calls() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![crate::testing::multi_tool_turn(&[
+            ("finish", json!({"summary": "done"})),
+            (
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+        ])]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+            "bye\n"
+        );
+        assert!(out.report.contains("changed: src/a.txt"));
     }
 
     #[tokio::test]

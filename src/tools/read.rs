@@ -29,7 +29,7 @@ pub fn read_file(
             "start_line {start} is past the end of '{path}' ({total} lines)"
         )));
     }
-    let max_end = start + MAX_READ_LINES - 1;
+    let max_end = start.saturating_add(MAX_READ_LINES - 1);
     let end = end_line.unwrap_or(max_end).min(max_end).min(total);
     let mut out = String::new();
     for (i, line) in lines.iter().enumerate().take(end).skip(start - 1) {
@@ -126,6 +126,15 @@ pub(crate) mod tests {
             read_file(&sb, "src/b.bin", None, None),
             Err(ToolError::Binary(_))
         ));
+    }
+
+    #[test]
+    fn read_file_huge_start_line_does_not_panic() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/empty.txt"), "").unwrap();
+        std::fs::write(d.path().join("src/one.txt"), "x\n").unwrap();
+        let _ = read_file(&sb, "src/empty.txt", Some(usize::MAX), None);
+        let _ = read_file(&sb, "src/one.txt", Some(usize::MAX), None);
     }
 
     #[test]

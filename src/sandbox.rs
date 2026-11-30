@@ -51,10 +51,19 @@ impl Sandbox {
     /// Resolve a path that may not exist yet (for file creation).
     pub fn resolve_new(&self, rel: &str) -> Result<PathBuf, SandboxError> {
         let lexical = self.lexical(rel)?;
+        // The path itself exists (possibly as a symlink): resolve it fully. A dangling
+        // symlink cannot be canonicalized and is refused, so writes never follow it.
+        if std::fs::symlink_metadata(&lexical).is_ok() {
+            let canon =
+                dunce::canonicalize(&lexical).map_err(|_| SandboxError::Escape(rel.to_string()))?;
+            self.check(&canon, rel)?;
+            return Ok(canon);
+        }
         // Canonicalize the deepest existing ancestor so symlinks are followed.
+        // symlink_metadata (not exists()) so a dangling link counts as existing.
         let mut existing = lexical.as_path();
         let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-        while !existing.exists() {
+        while std::fs::symlink_metadata(existing).is_err() {
             match (existing.parent(), existing.file_name()) {
                 (Some(parent), Some(name)) => {
                     rest.push(name);
@@ -234,6 +243,25 @@ mod tests {
             sb.resolve_new("src/link/new"),
             Err(SandboxError::Escape(_))
         ));
+    }
+
+    /// A dangling symlink must not let a "new" path write through to its target.
+    #[test]
+    fn rejects_dangling_symlink_target() {
+        let (d, sb) = project();
+        let other = tempfile::tempdir().unwrap();
+        let target = other.path().join("outside.txt");
+        let link = d.path().join("src/link.txt");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &link);
+        if made.is_err() {
+            eprintln!("skipping: cannot create symlinks here");
+            return;
+        }
+        assert!(sb.resolve_new("src/link.txt").is_err());
+        assert!(!target.exists());
     }
 
     #[cfg(windows)]

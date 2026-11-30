@@ -119,20 +119,38 @@ impl TaskManager {
             state.status = TaskStatus::Running;
             inner.publish(&tx, &state);
 
-            let codegraph = inner.pool.get(&root).await;
+            // Run in its own task so a panic surfaces as a JoinError instead of a
+            // task stuck in "running" forever.
+            let worker = inner.clone();
             let log_path = inner.log_dir.join(format!("{}.jsonl", state.id));
-            let outcome = run_task(
-                &*inner.backend,
-                input,
-                &inner.config.limits,
-                codegraph,
-                &inner.store,
-                &log_path,
-                cancel,
-            )
-            .await;
-            state.status = outcome.status;
-            state.report = Some(outcome.report);
+            let run = tokio::spawn(async move {
+                let codegraph = worker.pool.get(&root).await;
+                run_task(
+                    &*worker.backend,
+                    input,
+                    &worker.config.limits,
+                    codegraph,
+                    &worker.store,
+                    &log_path,
+                    cancel,
+                )
+                .await
+            });
+            match run.await {
+                Ok(outcome) => {
+                    state.status = outcome.status;
+                    state.report = Some(outcome.report);
+                }
+                Err(e) => {
+                    tracing::error!("task {} failed: {e}", state.id);
+                    state.status = TaskStatus::Error;
+                    state.report = Some(format!(
+                        "task: {}\nstatus: error\nnote: internal error in llm-bridge ({e}). \
+Changes made so far are kept; use revert_task to undo them.",
+                        state.id
+                    ));
+                }
+            }
             inner.publish(&tx, &state);
         });
         Ok(id)
@@ -446,5 +464,25 @@ mod tests {
         let id = e.mgr.delegate(req(p.path())).await.unwrap();
         let s = e.mgr.wait(&id, 10).await.unwrap();
         assert!(s.report.unwrap().contains("verify: `exit 0` passed"));
+    }
+
+    #[tokio::test]
+    async fn panicking_task_ends_as_error() {
+        let data = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(data.path()).unwrap();
+        let mgr = TaskManager::new(
+            Arc::new(crate::testing::PanickingBackend),
+            Config::default(),
+            store.clone(),
+            CodegraphPool::new(None),
+            data.path().join("logs"),
+        );
+        let p = git_project();
+        let id = mgr.delegate(req(p.path())).await.unwrap();
+        let s = mgr.wait(&id, 5).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Error);
+        assert!(s.report.unwrap().contains("internal error"));
+        assert_eq!(store.load(&id).unwrap().unwrap().status, TaskStatus::Error);
+        assert!(mgr.active().is_empty());
     }
 }

@@ -167,10 +167,14 @@ struct ModelEntry {
     id: String,
 }
 
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl LlmClient {
     pub fn new(cfg: &LlmConfig, request_timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(request_timeout)
+            // A remote Strata that is down should fail fast, not after the request timeout.
+            .connect_timeout(CONNECT_TIMEOUT.min(request_timeout))
             .build()
             .expect("reqwest client");
         LlmClient {
@@ -251,10 +255,11 @@ impl LlmClient {
     }
 
     fn map_err(&self, e: reqwest::Error) -> LlmError {
-        if e.is_timeout() {
-            LlmError::Timeout
-        } else if e.is_connect() {
+        // A connect timeout is both is_connect and is_timeout: it means "unreachable".
+        if e.is_connect() {
             LlmError::Unreachable(self.base_url.clone())
+        } else if e.is_timeout() {
+            LlmError::Timeout
         } else {
             LlmError::BadResponse(e.to_string())
         }
@@ -368,6 +373,25 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LlmError::Unreachable(_)));
         assert!(err.to_string().contains(&url));
+    }
+
+    /// A host that drops SYNs (e.g. a remote Strata that is down) must fail fast as
+    /// Unreachable, not wait out the long request timeout.
+    #[tokio::test]
+    async fn blackholed_host_fails_fast_as_unreachable() {
+        let url = "http://10.255.255.1:47831/v1";
+        let client = LlmClient::new(&cfg(url), Duration::from_secs(60));
+        let start = std::time::Instant::now();
+        let err = client
+            .chat(&[ChatMessage::user("x")], &[])
+            .await
+            .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, LlmError::Unreachable(_)), "{err:?}");
     }
 
     #[tokio::test]

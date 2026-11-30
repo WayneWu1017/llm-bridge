@@ -39,6 +39,41 @@ pub fn raw_tool_turn(name: &str, args: &str) -> Result<ChatOutcome, LlmError> {
     })
 }
 
+/// One assistant turn with several parallel tool calls, in the given order.
+pub fn multi_tool_turn(calls: &[(&str, serde_json::Value)]) -> Result<ChatOutcome, LlmError> {
+    let tool_calls = calls
+        .iter()
+        .map(|(name, args)| ToolCall {
+            id: format!("call_{}", CALL_ID.fetch_add(1, Ordering::Relaxed)),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: (*name).into(),
+                arguments: args.to_string(),
+            },
+        })
+        .collect();
+    Ok(ChatOutcome {
+        message: ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        },
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        cache_n: Some(90),
+    })
+}
+
+/// A backend whose every call panics (to test task supervision).
+pub struct PanickingBackend;
+
+impl ChatBackend for PanickingBackend {
+    fn chat<'a>(&'a self, _m: &'a [ChatMessage], _t: &'a [ToolDef]) -> ChatFuture<'a> {
+        Box::pin(async { panic!("backend exploded") })
+    }
+}
+
 /// An assistant turn with text and no tool calls.
 pub fn text_turn(text: &str) -> Result<ChatOutcome, LlmError> {
     Ok(ChatOutcome {

@@ -55,14 +55,26 @@ pub fn create_file(
     content: &str,
 ) -> Result<String, ToolError> {
     let abs = sb.resolve_new(path)?;
-    if abs.exists() {
+    if std::fs::symlink_metadata(&abs).is_ok() {
         return Err(ToolError::Exists(path.to_string()));
     }
     rec.before_write(&abs)?;
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&abs, content)?;
+    // create_new (O_EXCL) refuses anything that appeared meanwhile, symlinks included.
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&abs)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ToolError::Exists(path.to_string()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    std::io::Write::write_all(&mut f, content.as_bytes())?;
     Ok(format!(
         "created {}: {} lines",
         sb.relative(&abs),

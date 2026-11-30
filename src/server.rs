@@ -15,6 +15,7 @@ use crate::manager::{DelegateRequest, TaskManager};
 use crate::store::TaskState;
 
 pub const DEFAULT_WAIT_SECS: u64 = 45;
+pub const MAX_WAIT_SECS: u64 = 50;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DelegateParams {
@@ -206,11 +207,7 @@ impl Bridge {
         id: &str,
         wait_secs: Option<u64>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self
-            .manager
-            .wait(id, wait_secs.unwrap_or(DEFAULT_WAIT_SECS))
-            .await
-        {
+        match self.manager.wait(id, effective_wait(wait_secs)).await {
             Ok(state) => ok(state_text(&state)),
             Err(e) => fail(e),
         }
@@ -223,3 +220,23 @@ impl Bridge {
     instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nIf the result says status: running, call await_task with the task id.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
 )]
 impl ServerHandler for Bridge {}
+
+/// Long-poll seconds actually used. Capped so a call never outlives a client's
+/// tool timeout (Codex defaults to about 60s).
+pub fn effective_wait(wait_secs: Option<u64>) -> u64 {
+    wait_secs.unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_is_defaulted_and_capped() {
+        assert_eq!(effective_wait(None), DEFAULT_WAIT_SECS);
+        assert_eq!(effective_wait(Some(0)), 0);
+        assert_eq!(effective_wait(Some(30)), 30);
+        assert_eq!(effective_wait(Some(600)), MAX_WAIT_SECS);
+        const { assert!(MAX_WAIT_SECS < 60) };
+    }
+}

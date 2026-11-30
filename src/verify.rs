@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::config::ProjectConfig;
 
 pub const VERIFY_TAIL_LINES: usize = 30;
@@ -26,6 +28,16 @@ pub struct VerifyResult {
 
 /// `cmd /C` on Windows, `sh -c` elsewhere, with `cwd` as working directory.
 pub async fn run_verify(cmd: &str, cwd: &Path, timeout: Duration) -> VerifyResult {
+    run_verify_cancellable(cmd, cwd, timeout, &CancellationToken::new()).await
+}
+
+/// Like [`run_verify`], but `cancel` stops the command (whole process tree) early.
+pub async fn run_verify_cancellable(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> VerifyResult {
     let mut command = shell_command(cmd);
     command
         .current_dir(cwd)
@@ -47,13 +59,24 @@ pub async fn run_verify(cmd: &str, cwd: &Path, timeout: Duration) -> VerifyResul
     let pid = child.id();
     let wait = child.wait_with_output();
     tokio::pin!(wait);
-    let outcome = tokio::time::timeout(timeout, &mut wait).await;
-    if outcome.is_err() {
+    let outcome = tokio::select! {
+        r = tokio::time::timeout(timeout, &mut wait) => Some(r),
+        _ = cancel.cancelled() => None,
+    };
+    if !matches!(outcome, Some(Ok(_))) {
         // Kill the whole tree while the shell is still alive, so its children are found.
         if let Some(pid) = pid {
             kill_tree(pid).await;
         }
     }
+    let Some(outcome) = outcome else {
+        return VerifyResult {
+            passed: false,
+            exit_code: None,
+            tail: "verify command cancelled".into(),
+            timed_out: false,
+        };
+    };
     match outcome {
         Ok(Ok(out)) => {
             let mut all = String::from_utf8_lossy(&out.stdout).into_owned();
