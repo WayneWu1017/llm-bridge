@@ -51,10 +51,28 @@ enum Command {
     },
 }
 
+/// Shown when someone runs the bare binary in a terminal instead of from an MCP client.
+const TERMINAL_HINT: &str = "\
+llm-bridge is an MCP server: MCP clients (Claude Code, Codex, Antigravity) start it
+and talk to it over stdin/stdout, so running it by hand just waits for a client.
+
+To set it up for a project, run in that project:
+  llm-bridge init      register it with Claude Code, Codex and Antigravity CLI
+  llm-bridge uninit    remove that setup again
+
+More: llm-bridge --help";
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        None => serve(),
+        None => {
+            // Clients always pipe stdin; a terminal means a person ran it by hand.
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprintln!("{TERMINAL_HINT}");
+                return Ok(());
+            }
+            serve()
+        }
         Some(Command::Init {
             path,
             target,
