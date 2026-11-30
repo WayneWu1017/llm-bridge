@@ -2,6 +2,7 @@ pub mod codegraph;
 pub mod config;
 pub mod harness;
 pub mod llm;
+pub mod manager;
 pub mod prompt;
 pub mod report;
 pub mod sandbox;
