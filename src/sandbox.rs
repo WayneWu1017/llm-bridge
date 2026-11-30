@@ -1,0 +1,248 @@
+//! Keeps every file operation inside one project root.
+
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("project root is not a git repository (no .git found)")]
+    NotGitRepo,
+    #[error("path '{0}' is outside the project root; use a path relative to the project")]
+    Escape(String),
+    #[error("paths inside .git/ are not allowed")]
+    GitDir,
+    #[error("file or directory '{0}' does not exist")]
+    NotFound(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    pub fn new(project_root: &Path) -> Result<Sandbox, SandboxError> {
+        let root = dunce::canonicalize(project_root)?;
+        if !root.join(".git").exists() {
+            return Err(SandboxError::NotGitRepo);
+        }
+        Ok(Sandbox { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolve an existing path inside the root.
+    pub fn resolve(&self, rel: &str) -> Result<PathBuf, SandboxError> {
+        let lexical = self.lexical(rel)?;
+        let canon = match dunce::canonicalize(&lexical) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SandboxError::NotFound(rel.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.check(&canon, rel)?;
+        Ok(canon)
+    }
+
+    /// Resolve a path that may not exist yet (for file creation).
+    pub fn resolve_new(&self, rel: &str) -> Result<PathBuf, SandboxError> {
+        let lexical = self.lexical(rel)?;
+        // Canonicalize the deepest existing ancestor so symlinks are followed.
+        let mut existing = lexical.as_path();
+        let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+        while !existing.exists() {
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name);
+                    existing = parent;
+                }
+                _ => return Err(SandboxError::Escape(rel.to_string())),
+            }
+        }
+        let mut full = dunce::canonicalize(existing)?;
+        for name in rest.into_iter().rev() {
+            full.push(name);
+        }
+        self.check(&full, rel)?;
+        Ok(full)
+    }
+
+    /// `/`-separated path relative to the root, for display.
+    pub fn relative(&self, abs: &Path) -> String {
+        let skip = self.root.components().count();
+        abs.components()
+            .skip(skip)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Join onto the root and resolve `.`/`..` without touching the filesystem.
+    fn lexical(&self, rel: &str) -> Result<PathBuf, SandboxError> {
+        let p = Path::new(rel);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.root.join(p)
+        };
+        let mut out = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !out.pop() {
+                        return Err(SandboxError::Escape(rel.to_string()));
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        if !self.contains(&out) {
+            return Err(SandboxError::Escape(rel.to_string()));
+        }
+        Ok(out)
+    }
+
+    fn check(&self, abs: &Path, rel: &str) -> Result<(), SandboxError> {
+        if !self.contains(abs) {
+            return Err(SandboxError::Escape(rel.to_string()));
+        }
+        let skip = self.root.components().count();
+        if abs
+            .components()
+            .skip(skip)
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        {
+            return Err(SandboxError::GitDir);
+        }
+        Ok(())
+    }
+
+    fn contains(&self, p: &Path) -> bool {
+        if cfg!(windows) {
+            let norm = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+            norm(p).starts_with(norm(&self.root))
+        } else {
+            p.starts_with(&self.root)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, Sandbox) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}").unwrap();
+        let sb = Sandbox::new(dir.path()).unwrap();
+        (dir, sb)
+    }
+
+    #[test]
+    fn rejects_non_git_root() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Sandbox::new(dir.path()),
+            Err(SandboxError::NotGitRepo)
+        ));
+    }
+
+    #[test]
+    fn resolves_relative_inside() {
+        let (_d, sb) = project();
+        let p = sb.resolve("src/a.rs").unwrap();
+        assert!(p.starts_with(sb.root()));
+        assert_eq!(sb.relative(&p), "src/a.rs");
+    }
+
+    #[test]
+    fn rejects_parent_escape() {
+        let (_d, sb) = project();
+        assert!(matches!(sb.resolve("../x"), Err(SandboxError::Escape(_))));
+        assert!(matches!(
+            sb.resolve_new("src/../../x"),
+            Err(SandboxError::Escape(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_absolute_outside() {
+        let (_d, sb) = project();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("f"), "x").unwrap();
+        let abs = other.path().join("f");
+        assert!(matches!(
+            sb.resolve(abs.to_str().unwrap()),
+            Err(SandboxError::Escape(_))
+        ));
+        assert!(matches!(
+            sb.resolve_new(other.path().join("g").to_str().unwrap()),
+            Err(SandboxError::Escape(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_git_dir() {
+        let (_d, sb) = project();
+        assert!(matches!(
+            sb.resolve(".git/config"),
+            Err(SandboxError::GitDir)
+        ));
+        assert!(matches!(
+            sb.resolve_new(".git/hooks/x"),
+            Err(SandboxError::GitDir)
+        ));
+    }
+
+    #[test]
+    fn resolve_new_allows_missing_file() {
+        let (_d, sb) = project();
+        let p = sb.resolve_new("src/new/b.rs").unwrap();
+        assert!(p.starts_with(sb.root()));
+        assert_eq!(sb.relative(&p), "src/new/b.rs");
+    }
+
+    #[test]
+    fn resolve_missing_is_not_found() {
+        let (_d, sb) = project();
+        assert!(matches!(
+            sb.resolve("src/missing.rs"),
+            Err(SandboxError::NotFound(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escape() {
+        let (d, sb) = project();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("f"), "x").unwrap();
+        std::os::unix::fs::symlink(other.path(), d.path().join("src/link")).unwrap();
+        assert!(matches!(
+            sb.resolve("src/link/f"),
+            Err(SandboxError::Escape(_))
+        ));
+        assert!(matches!(
+            sb.resolve_new("src/link/new"),
+            Err(SandboxError::Escape(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_insensitive_root() {
+        let (d, _sb) = project();
+        let upper = d.path().to_str().unwrap().to_uppercase();
+        let sb = Sandbox::new(Path::new(&upper)).unwrap();
+        assert!(sb.resolve("src/a.rs").is_ok());
+        assert!(sb.resolve("SRC/A.RS").is_ok());
+    }
+}
