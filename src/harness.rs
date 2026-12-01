@@ -186,7 +186,7 @@ impl Run {
             if cancel.is_cancelled() {
                 return TaskStatus::Cancelled;
             }
-            if self.stats.tool_calls >= limits.max_tool_rounds {
+            if self.stats.tool_calls >= limits.max_tool_calls {
                 self.note = format!(
                     "stopped after {} tool calls without finishing",
                     self.stats.tool_calls
@@ -435,7 +435,7 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            max_tool_rounds: 40,
+            max_tool_calls: 40,
             max_verify_attempts: 3,
             task_timeout_secs: 60,
             request_timeout_secs: 60,
@@ -607,7 +607,7 @@ mod tests {
             .collect();
         let b = ScriptedBackend::new(script);
         let mut l = limits();
-        l.max_tool_rounds = 3;
+        l.max_tool_calls = 3;
         let out = run(&e, &b, None, l).await;
         assert_eq!(out.status, TaskStatus::GaveUp);
         assert_eq!(b.requests().len(), 3);

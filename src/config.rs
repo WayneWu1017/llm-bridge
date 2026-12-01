@@ -1,5 +1,6 @@
 //! Global and per-project configuration.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -18,12 +19,16 @@ pub struct LlmConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    /// Sent as `reasoning_effort` on every chat request; "" = do not send it.
+    pub reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Limits {
-    pub max_tool_rounds: u32,
+    /// Counts tool calls, not model turns; `max_tool_rounds` is the old name.
+    #[serde(alias = "max_tool_rounds")]
+    pub max_tool_calls: u32,
     pub max_verify_attempts: u32,
     pub task_timeout_secs: u64,
     pub request_timeout_secs: u64,
@@ -42,6 +47,7 @@ impl Default for LlmConfig {
             base_url: "http://127.0.0.1:47831/v1".into(),
             model: "iq3_s".into(),
             api_key: String::new(),
+            reasoning_effort: "medium".into(),
         }
     }
 }
@@ -49,7 +55,7 @@ impl Default for LlmConfig {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_tool_rounds: 40,
+            max_tool_calls: 40,
             max_verify_attempts: 3,
             task_timeout_secs: 1800,
             request_timeout_secs: 600,
@@ -73,6 +79,8 @@ impl Config {
 #[serde(default)]
 pub struct ProjectConfig {
     pub verify: Option<String>,
+    /// Extra environment for the verify command; `${NAME}` expands from llm-bridge's own env.
+    pub env: BTreeMap<String, String>,
 }
 
 impl ProjectConfig {
@@ -127,11 +135,40 @@ mod tests {
         assert_eq!(c.llm.base_url, "http://127.0.0.1:47831/v1");
         assert_eq!(c.llm.model, "iq3_s");
         assert_eq!(c.llm.api_key, "");
-        assert_eq!(c.limits.max_tool_rounds, 40);
+        assert_eq!(c.limits.max_tool_calls, 40);
         assert_eq!(c.limits.max_verify_attempts, 3);
         assert_eq!(c.limits.task_timeout_secs, 1800);
         assert_eq!(c.limits.request_timeout_secs, 600);
         assert_eq!(c.codegraph.command, "");
+        assert_eq!(c.llm.reasoning_effort, "medium");
+    }
+
+    #[test]
+    fn old_max_tool_rounds_key_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[limits]\nmax_tool_rounds = 12\n").unwrap();
+        assert_eq!(Config::load_from(&p).unwrap().limits.max_tool_calls, 12);
+    }
+
+    #[test]
+    fn empty_reasoning_effort_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[llm]\nreasoning_effort = \"\"\n").unwrap();
+        assert_eq!(Config::load_from(&p).unwrap().llm.reasoning_effort, "");
+    }
+
+    #[test]
+    fn project_config_reads_env() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".llm-bridge.toml"),
+            "verify = \"x\"\n[env]\nPATH = \"C:\\\\bin;${PATH}\"\n",
+        )
+        .unwrap();
+        let p = ProjectConfig::load(dir.path()).unwrap();
+        assert_eq!(p.env["PATH"], "C:\\bin;${PATH}");
     }
 
     #[test]
@@ -142,7 +179,7 @@ mod tests {
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.llm.model, "x");
         assert_eq!(c.llm.base_url, "http://127.0.0.1:47831/v1");
-        assert_eq!(c.limits.max_tool_rounds, 40);
+        assert_eq!(c.limits.max_tool_calls, 40);
     }
 
     #[test]

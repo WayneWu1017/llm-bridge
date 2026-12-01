@@ -151,6 +151,7 @@ mod tests {
     fn project(verify: Option<&str>) -> ProjectConfig {
         ProjectConfig {
             verify: verify.map(String::from),
+            ..Default::default()
         }
     }
 

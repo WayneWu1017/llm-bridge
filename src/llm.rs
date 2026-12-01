@@ -283,6 +283,7 @@ mod tests {
             base_url: url.into(),
             model: "iq3_s".into(),
             api_key: String::new(),
+            reasoning_effort: "medium".into(),
         }
     }
 
