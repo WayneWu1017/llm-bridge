@@ -167,7 +167,7 @@ pub fn render(
     lines.join("\n")
 }
 
-fn format_duration(d: Duration) -> String {
+pub fn format_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 60 {
         format!("{}m{:02}s", s / 60, s % 60)
@@ -176,7 +176,7 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-fn format_tokens(n: u64) -> String {
+pub fn format_tokens(n: u64) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
     } else {

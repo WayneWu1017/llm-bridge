@@ -182,6 +182,10 @@ async fn e2e_await_after_running() {
     .await;
     let first = text(&r);
     let id = task_id(&first);
+    assert!(
+        first.contains(&format!("llm-bridge wait {id}")),
+        "running text should offer the background wait: {first}"
+    );
     let r = call(&h, "await_task", json!({"task_id": id, "wait_secs": 30})).await;
     assert!(text(&r).contains("status: success"), "{}", text(&r));
 }
@@ -207,4 +211,71 @@ async fn e2e_bridge_status_reports_model() {
     let t = text(&r);
     assert!(t.contains("reachable"), "{t}");
     assert!(t.contains("iq3_s"), "{t}");
+}
+
+#[tokio::test]
+async fn e2e_delegate_accepts_new_params() {
+    let h = start().await;
+    let root = h.project.path().to_string_lossy().into_owned();
+    let r = call(
+        &h,
+        "delegate_task",
+        json!({"project_root": root, "task": "change hello to bye", "wait_secs": 30,
+               "reasoning": "low", "max_tool_calls": 5, "timeout_secs": 120}),
+    )
+    .await;
+    let report = text(&r);
+    assert!(report.contains("status: success"), "{report}");
+    assert!(report.contains("/5 tool calls"), "{report}");
+    assert!(report.contains("reasoning low"), "{report}");
+    let bodies = h._mock.received_requests().await.unwrap();
+    let chats: Vec<serde_json::Value> = bodies
+        .iter()
+        .filter(|r| r.url.path().ends_with("/chat/completions"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert!(!chats.is_empty());
+    for b in chats {
+        assert_eq!(b["reasoning_effort"], "low", "{b}");
+        assert_eq!(b["stream"], true, "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_cancel_finished_task() {
+    let h = start().await;
+    let root = h.project.path().to_string_lossy().into_owned();
+    let r = call(
+        &h,
+        "delegate_task",
+        json!({"project_root": root, "task": "change hello to bye", "wait_secs": 30}),
+    )
+    .await;
+    let id = task_id(&text(&r));
+    let r = call(&h, "cancel_task", json!({"task_id": id})).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    assert!(text(&r).contains("status: success"), "{}", text(&r));
+    assert!(text(&r).contains("nothing to cancel"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn e2e_rejects_unknown_reasoning_level() {
+    let h = start().await;
+    let root = h.project.path().to_string_lossy().into_owned();
+    let r = h
+        .client
+        .call_tool(
+            CallToolRequestParams::new("delegate_task").with_arguments(
+                json!({"project_root": root, "task": "x", "reasoning": "extreme"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await;
+    let rejected = match r {
+        Err(_) => true,
+        Ok(res) => res.is_error == Some(true),
+    };
+    assert!(rejected, "an unknown reasoning level must be refused");
 }

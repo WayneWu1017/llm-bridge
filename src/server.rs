@@ -12,7 +12,8 @@ use serde::Deserialize;
 
 use crate::llm::LlmClient;
 use crate::manager::{CancelOutcome, DelegateRequest, TaskManager};
-use crate::store::TaskState;
+use crate::progress::{state_text, status_line};
+use crate::store::now_secs;
 
 pub const DEFAULT_WAIT_SECS: u64 = 45;
 pub const MAX_WAIT_SECS: u64 = 50;
@@ -32,6 +33,38 @@ pub struct DelegateParams {
     /// Seconds to wait for the result before returning "running" (default 45).
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// How long the local model thinks before acting. "low" for small, fully specified
+    /// changes; "medium" (default) otherwise; "high" only for tricky logic. Avoid "none":
+    /// in tests it made noticeably more mistakes.
+    #[serde(default)]
+    pub reasoning: Option<Reasoning>,
+    /// Tool-call budget for this task (default and maximum: the server's limit, 40).
+    /// Use a smaller one, e.g. 15, for small tasks so they give up early instead of wandering.
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+    /// Time limit for this task in seconds (60 up to the server's limit, default 1800).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Reasoning {
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl Reasoning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reasoning::None => "none",
+            Reasoning::Low => "low",
+            Reasoning::Medium => "medium",
+            Reasoning::High => "high",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -76,20 +109,6 @@ fn fail(text: impl Into<String>) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
 }
 
-fn state_text(s: &TaskState) -> String {
-    if s.status.is_finished() {
-        s.report
-            .clone()
-            .unwrap_or_else(|| format!("task: {}\nstatus: {}", s.id, s.status.as_str()))
-    } else {
-        format!(
-            "task: {}\nstatus: {}\nCall await_task with this task id to keep waiting.",
-            s.id,
-            s.status.as_str()
-        )
-    }
-}
-
 #[tool_router]
 impl Bridge {
     pub fn new(manager: TaskManager, llm: LlmClient) -> Self {
@@ -112,7 +131,9 @@ impl Bridge {
             task: p.task,
             files: p.files.unwrap_or_default(),
             verify: p.verify,
-            ..Default::default()
+            reasoning: p.reasoning.map(|r| r.as_str().to_string()),
+            max_tool_calls: p.max_tool_calls,
+            timeout_secs: p.timeout_secs,
         };
         let id = match self.manager.delegate(req).await {
             Ok(id) => id,
@@ -197,17 +218,8 @@ impl Bridge {
         let tasks = if active.is_empty() {
             "active tasks: (none)".to_string()
         } else {
-            let lines: Vec<String> = active
-                .iter()
-                .map(|s| {
-                    format!(
-                        "- {} [{}] {}",
-                        s.id,
-                        s.status.as_str(),
-                        s.task.chars().take(80).collect::<String>()
-                    )
-                })
-                .collect();
+            let now = now_secs();
+            let lines: Vec<String> = active.iter().map(|s| status_line(s, now)).collect();
             format!("active tasks:\n{}", lines.join("\n"))
         };
         ok(format!(
@@ -222,7 +234,7 @@ impl Bridge {
         wait_secs: Option<u64>,
     ) -> Result<CallToolResult, ErrorData> {
         match self.manager.wait(id, effective_wait(wait_secs)).await {
-            Ok(state) => ok(state_text(&state)),
+            Ok(state) => ok(state_text(&state, now_secs())),
             Err(e) => fail(e),
         }
     }
@@ -231,7 +243,7 @@ impl Bridge {
 #[tool_handler(
     router = self.tool_router,
     name = "llm-bridge",
-    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nIf the result says status: running, call await_task with the task id.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
+    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nSize it: `reasoning: \"low\"` and a smaller `max_tool_calls` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id>` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
 )]
 impl ServerHandler for Bridge {}
 
