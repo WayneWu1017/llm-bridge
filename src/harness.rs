@@ -12,7 +12,7 @@ use crate::config::Limits;
 use crate::llm::{ChatBackend, ChatMessage, ChatRequest, StreamPhase, ToolDef};
 use crate::progress::{Phase, ProgressSink};
 use crate::prompt::{system_prompt, task_message};
-use crate::report::{RunStats, compute_changes, render};
+use crate::report::{RunStats, VerifyContext, compute_changes, render};
 use crate::sandbox::Sandbox;
 use crate::store::{TaskId, TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::grep::grep;
@@ -151,13 +151,37 @@ pub async fn run_task(
         rec,
         codegraph,
         log_path: log_path.to_path_buf(),
-        stats: RunStats::default(),
+        stats: RunStats {
+            max_tool_calls: input.max_tool_calls,
+            max_verify_attempts: limits.max_verify_attempts,
+            reasoning_effort: input.reasoning_effort.clone(),
+            ..RunStats::default()
+        },
         last_verify: None,
         note: String::new(),
         progress,
+        stop: None,
+        reminded: false,
     };
     let started = Instant::now();
     let status = run.drive(backend, &input, limits, &cancel, started).await;
+    run.stats.verify_context = match run.stop {
+        Some(StopReason::TimeLimit) => VerifyContext::TimeLimit,
+        Some(StopReason::ToolLimit) => {
+            // The model ran out of tool calls: still tell the caller whether its edits work.
+            let changed = !compute_changes(&run.sb, &run.rec.touched()).is_empty();
+            if let (true, Some(cmd)) = (changed, input.verify.as_deref()) {
+                let remaining = Duration::from_secs(input.timeout_secs)
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_secs(60));
+                run.run_verify(cmd, &input, remaining, &cancel).await;
+                VerifyContext::AfterToolLimit
+            } else {
+                VerifyContext::Normal
+            }
+        }
+        None => VerifyContext::Normal,
+    };
     run.stats.elapsed = started.elapsed();
     let _ = run.rec.finalize();
     let changes = compute_changes(&run.sb, &run.rec.touched());
@@ -182,6 +206,39 @@ struct Run {
     last_verify: Option<VerifyResult>,
     note: String,
     progress: ProgressSink,
+    stop: Option<StopReason>,
+    /// The near-limit reminder was already sent.
+    reminded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    ToolLimit,
+    TimeLimit,
+}
+
+/// One nudge to wrap up when few tool calls or little time is left.
+pub fn limit_reminder(
+    tool_calls: u32,
+    max_calls: u32,
+    elapsed: Duration,
+    timeout: Duration,
+) -> Option<String> {
+    let calls_left = max_calls.saturating_sub(tool_calls);
+    let low_calls = calls_left <= (max_calls / 8).max(3);
+    let low_time = elapsed >= timeout * 4 / 5;
+    if !(low_calls || low_time) {
+        return None;
+    }
+    let minutes_left = timeout
+        .saturating_sub(elapsed)
+        .as_secs()
+        .div_ceil(60)
+        .max(1);
+    Some(format!(
+        "Only {calls_left} tool calls left (about {minutes_left} minutes). \
+Stop exploring: make the remaining edits now and call finish."
+    ))
 }
 
 impl Run {
@@ -218,6 +275,7 @@ impl Run {
                 return TaskStatus::Cancelled;
             }
             if self.stats.tool_calls >= input.max_tool_calls {
+                self.stop = Some(StopReason::ToolLimit);
                 self.note = format!(
                     "stopped after {} tool calls without finishing",
                     self.stats.tool_calls
@@ -225,6 +283,7 @@ impl Run {
                 return TaskStatus::GaveUp;
             }
             if started.elapsed() >= budget {
+                self.stop = Some(StopReason::TimeLimit);
                 self.note = format!("stopped after the {}s task time limit", budget.as_secs());
                 return TaskStatus::GaveUp;
             }
@@ -250,8 +309,12 @@ impl Run {
                     return TaskStatus::Error;
                 }
             };
-            self.stats.prompt_tokens += outcome.prompt_tokens;
+            self.stats.model_turns += 1;
+            self.stats.peak_context = self.stats.peak_context.max(outcome.prompt_tokens);
             self.stats.completion_tokens += outcome.completion_tokens;
+            if let Some(r) = outcome.reasoning_tokens {
+                *self.stats.reasoning_tokens.get_or_insert(0) += r;
+            }
             let context = outcome.prompt_tokens;
             self.progress.update(|p| p.context_tokens = context);
             let calls = outcome.message.tool_calls.clone().unwrap_or_default();
@@ -306,6 +369,19 @@ impl Run {
                 }
                 messages.push(ChatMessage::tool_result(&call.id, result));
             }
+            if finished.is_none() && !self.reminded {
+                let tip = limit_reminder(
+                    self.stats.tool_calls,
+                    input.max_tool_calls,
+                    started.elapsed(),
+                    budget,
+                );
+                if let Some(tip) = tip {
+                    // Appended, never inserted: earlier messages stay byte-identical for the cache.
+                    messages.push(ChatMessage::user(tip));
+                    self.reminded = true;
+                }
+            }
             self.log(json!({
                 "round": round,
                 "request_messages": request_len,
@@ -339,28 +415,41 @@ impl Run {
         let remaining = Duration::from_secs(input.timeout_secs)
             .saturating_sub(started.elapsed())
             .max(Duration::from_secs(10));
-        self.progress.update(|p| p.phase = Phase::Verify);
-        let result =
-            run_verify_cancellable(cmd, self.sb.root(), remaining, cancel, &input.verify_env).await;
-        if cancel.is_cancelled() {
+        let Some(result) = self.run_verify(cmd, input, remaining, cancel).await else {
             return FinishOutcome::Done(TaskStatus::Cancelled);
-        }
-        self.stats.verify_attempts += 1;
-        let attempts = self.stats.verify_attempts;
-        self.progress.update(|p| p.verify_attempts = attempts);
-        let passed = result.passed;
+        };
         let feedback = format!(
             "Verification `{cmd}` failed. Fix the problem, then call finish again.\n{}",
             result.tail
         );
-        self.last_verify = Some(result);
-        if passed {
+        if result.passed {
             FinishOutcome::Done(TaskStatus::Success)
         } else if self.stats.verify_attempts >= limits.max_verify_attempts {
             FinishOutcome::Done(TaskStatus::VerifyFailed)
         } else {
             FinishOutcome::Retry(truncate_output(feedback))
         }
+    }
+
+    /// Run the verify command once and record it; None when cancelled meanwhile.
+    async fn run_verify(
+        &mut self,
+        cmd: &str,
+        input: &TaskInput,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<VerifyResult> {
+        self.progress.update(|p| p.phase = Phase::Verify);
+        let result =
+            run_verify_cancellable(cmd, self.sb.root(), timeout, cancel, &input.verify_env).await;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.stats.verify_attempts += 1;
+        let attempts = self.stats.verify_attempts;
+        self.progress.update(|p| p.verify_attempts = attempts);
+        self.last_verify = Some(result.clone());
+        Some(result)
     }
 
     /// Run one non-finish tool; every failure becomes an `Error: …` string for the model.
@@ -664,7 +753,7 @@ mod tests {
         ]);
         let out = run(&e, &b, Some(verify), limits()).await;
         assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
-        assert!(out.report.contains("2 verify attempts"));
+        assert!(out.report.contains("2/3 verify attempts"));
         let results = tool_results(&b.requests()[1]);
         assert!(results[0].contains("E0308"), "{results:?}");
     }
@@ -875,5 +964,87 @@ mod tests {
         assert_eq!(p.last_tool.as_deref(), Some("edit_file src/a.txt"));
         assert_eq!(p.turn_output_tokens, 2);
         assert_eq!(p.context_tokens, 100);
+    }
+
+    #[test]
+    fn limit_reminder_thresholds() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(limit_reminder(34, 40, min(1), min(30)), None);
+        let r = limit_reminder(35, 40, min(1), min(30)).unwrap();
+        assert!(r.contains("Only 5 tool calls left"), "{r}");
+        let r = limit_reminder(0, 40, min(24), min(30)).unwrap();
+        assert!(r.contains("about 6 minutes"), "{r}");
+        assert_eq!(limit_reminder(0, 10, min(0), min(30)), None);
+    }
+
+    #[tokio::test]
+    async fn reminder_appended_once_and_history_append_only() {
+        let e = env();
+        let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+        let b = ScriptedBackend::new(vec![
+            read(),
+            read(),
+            read(),
+            read(),
+            read(),
+            tool_turn("finish", json!({"summary": "x"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 6;
+        let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        let reqs = b.requests();
+        let last = reqs.last().unwrap();
+        let reminders = last
+            .iter()
+            .filter(|m| {
+                m.role == "user"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("tool calls left"))
+            })
+            .count();
+        assert_eq!(reminders, 1);
+        for pair in reqs.windows(2) {
+            let (prev, next) = (&pair[0], &pair[1]);
+            assert_eq!(&next[..prev.len()], &prev[..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_limit_with_changes_runs_verify() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, p) = run_input(&e, &b, input(&e, Some("exit 0")), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert!(
+            out.report
+                .contains("passed (run after the tool-call limit)"),
+            "{}",
+            out.report
+        );
+        assert_eq!(p.verify_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn tool_limit_without_changes_skips_verify() {
+        let e = env();
+        let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+        let b = ScriptedBackend::new(vec![read(), read(), read()]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, _) = run_input(&e, &b, input(&e, Some("exit 0")), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert!(out.report.contains("not run"), "{}", out.report);
+        assert!(!out.report.contains("after the tool-call limit"));
     }
 }
