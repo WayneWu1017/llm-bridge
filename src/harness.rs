@@ -298,8 +298,15 @@ impl Run {
                 tools: &tools,
                 reasoning_effort: input.reasoning_effort.as_deref(),
             };
+            // A streaming turn never hits the idle timeout, so the task limit is enforced here.
+            let deadline = tokio::time::Instant::from_std(started + budget);
             let outcome = tokio::select! {
                 _ = cancel.cancelled() => return TaskStatus::Cancelled,
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.stop = Some(StopReason::TimeLimit);
+                    self.note = format!("stopped after the {}s task time limit", budget.as_secs());
+                    return TaskStatus::GaveUp;
+                }
                 r = backend.chat(request, &on_delta) => r,
             };
             let outcome = match outcome {
@@ -1046,5 +1053,23 @@ mod tests {
         assert_eq!(out.status, TaskStatus::GaveUp);
         assert!(out.report.contains("not run"), "{}", out.report);
         assert!(!out.report.contains("after the tool-call limit"));
+    }
+
+    /// Review fix #1: a model turn that outlasts the task's time limit is cut off.
+    #[tokio::test]
+    async fn time_limit_applies_during_a_model_turn() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish()).with_delay(Duration::from_secs(4));
+        let mut l = limits();
+        l.task_timeout_secs = 1;
+        let start = Instant::now();
+        let (out, _) = run_input(&e, &b, input(&e, Some("exit 0")), l).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert!(out.report.contains("time limit"), "{}", out.report);
     }
 }

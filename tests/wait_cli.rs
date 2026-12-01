@@ -31,6 +31,7 @@ fn wait_cmd(data: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("LLM_BRIDGE_DATA_DIR", data)
         .env("LLM_BRIDGE_WAIT_POLL_MS", "50")
+        .env("LLM_BRIDGE_WAIT_CONFIRM_MS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -104,4 +105,22 @@ fn wait_timeout_exits_3() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("status: running"), "{stdout}");
+}
+
+/// Review fix #2: a stale heartbeat that resumes within the confirm window is not "dead".
+#[test]
+fn wait_does_not_interrupt_when_heartbeat_resumes() {
+    let d = tempfile::tempdir().unwrap();
+    write_state(d.path(), "t1", "running", None, now() - 120);
+    let child = wait_cmd(d.path(), &["t1"])
+        .env("LLM_BRIDGE_WAIT_CONFIRM_MS", "2000")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    write_state(d.path(), "t1", "running", None, now());
+    std::thread::sleep(Duration::from_millis(500));
+    write_state(d.path(), "t1", "success", Some(REPORT), now());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{REPORT}\n"));
 }

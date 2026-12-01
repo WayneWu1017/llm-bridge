@@ -111,10 +111,12 @@ pub fn render(
             .collect();
         lines.push(format!("changed: {}", list.join(", ")));
     }
-    let after_limit = if stats.verify_context == VerifyContext::AfterToolLimit {
-        " (run after the tool-call limit)"
-    } else {
-        ""
+    let after_limit = match stats.verify_context {
+        VerifyContext::AfterToolLimit => " (run after the tool-call limit)",
+        VerifyContext::TimeLimit => {
+            " (earlier attempt; the final code was not verified: task time limit reached)"
+        }
+        VerifyContext::Normal => "",
     };
     lines.push(match (verify_cmd, verify) {
         (None, _) => "verify: none configured (unverified)".into(),
@@ -415,6 +417,34 @@ mod tests {
         assert!(out.contains("status: verify_failed"));
         assert!(
             out.contains("verify: `cargo check` FAILED (exit 101)\nerror[E0308]: mismatched types")
+        );
+    }
+
+    /// Review fix #5: after a time-limit stop, an earlier verify result is labelled as such.
+    #[test]
+    fn time_limit_marks_earlier_verify_result() {
+        let failed = VerifyResult {
+            passed: false,
+            exit_code: Some(1),
+            tail: "boom".into(),
+            timed_out: false,
+        };
+        let s = RunStats {
+            verify_context: VerifyContext::TimeLimit,
+            ..stats()
+        };
+        let out = render(
+            "t1",
+            TaskStatus::GaveUp,
+            &[change("a", 1)],
+            Some(&failed),
+            Some("make test"),
+            &s,
+            "",
+        );
+        assert!(
+            out.contains("FAILED (exit 1) (earlier attempt; the final code was not verified: task time limit reached)"),
+            "{out}"
         );
     }
 }

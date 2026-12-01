@@ -7,7 +7,7 @@ use llm_bridge::llm::LlmClient;
 use llm_bridge::manager::TaskManager;
 use llm_bridge::progress::state_text;
 use llm_bridge::server::Bridge;
-use llm_bridge::store::{TaskStore, now_secs};
+use llm_bridge::store::{STALE_CONFIRM_SECS, TaskStore, now_secs};
 use llm_bridge::wait::{WaitEnd, wait_on_disk};
 use std::path::PathBuf;
 
@@ -102,16 +102,21 @@ fn main() -> anyhow::Result<()> {
 fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
     let data_dir = config::data_dir();
     let store = TaskStore::new(&data_dir)?;
-    // Test hook only: poll faster than the normal 2s.
+    // Test hooks only: poll faster than 2s, confirm a dead task sooner than 20s.
     let poll_ms = std::env::var("LLM_BRIDGE_WAIT_POLL_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2000);
+    let confirm_ms = std::env::var("LLM_BRIDGE_WAIT_CONFIRM_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(STALE_CONFIRM_SECS * 1000);
     let end = wait_on_disk(
         &store,
         task_id,
         Duration::from_millis(poll_ms),
         timeout_secs.map(Duration::from_secs),
+        Duration::from_millis(confirm_ms),
     );
     match end {
         Ok(WaitEnd::Finished(state)) => {

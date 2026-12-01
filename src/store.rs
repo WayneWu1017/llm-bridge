@@ -65,9 +65,44 @@ pub const HEARTBEAT_SECS: u64 = 15;
 /// An unfinished task whose heartbeat is older than this has lost its process.
 pub const STALE_SECS: u64 = 60;
 
+/// A waiter declares a stale task dead only after its heartbeat stayed unchanged this
+/// long in its own observation; longer than [`HEARTBEAT_SECS`], so an owner that was
+/// merely suspended (sleep/resume, a clock jump) gets to write again first.
+pub const STALE_CONFIRM_SECS: u64 = 20;
+
 /// True for an unfinished task whose owner stopped writing heartbeats.
 pub fn is_stale(s: &TaskState, now: u64) -> bool {
     !s.status.is_finished() && now.saturating_sub(s.heartbeat_at) > STALE_SECS
+}
+
+/// Tracks one task's heartbeat across polls to decide when it is really dead.
+pub struct StaleWatch {
+    confirm: std::time::Duration,
+    seen: Option<(u64, std::time::Instant)>,
+}
+
+impl StaleWatch {
+    pub fn new(confirm: std::time::Duration) -> Self {
+        StaleWatch {
+            confirm,
+            seen: None,
+        }
+    }
+
+    /// True once `s` has been stale with the same heartbeat for the whole confirm window.
+    pub fn dead(&mut self, s: &TaskState, now: u64) -> bool {
+        if !is_stale(s, now) {
+            self.seen = None;
+            return false;
+        }
+        match self.seen {
+            Some((beat, since)) if beat == s.heartbeat_at => since.elapsed() >= self.confirm,
+            _ => {
+                self.seen = Some((s.heartbeat_at, std::time::Instant::now()));
+                self.confirm.is_zero()
+            }
+        }
+    }
 }
 
 pub fn new_task_id() -> TaskId {
@@ -130,6 +165,17 @@ impl TaskStore {
             return Ok(None);
         }
         read_json(&self.task_dir(id).join("state.json"))
+    }
+
+    /// Interrupt the task only if its file still holds what the caller judged dead;
+    /// if the owner wrote meanwhile, return that newer state and write nothing.
+    pub fn interrupt_if_unchanged(&self, seen: &TaskState) -> io::Result<TaskState> {
+        if let Some(current) = self.load(&seen.id)?
+            && (current.status != seen.status || current.heartbeat_at != seen.heartbeat_at)
+        {
+            return Ok(current);
+        }
+        self.interrupt(seen.clone())
     }
 
     /// Mark a task whose process is gone as interrupted, and save that.
@@ -198,7 +244,8 @@ fn is_safe_id(id: &str) -> bool {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    // Per process: the owner and a waiter in another process may write the same file.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
     std::fs::rename(&tmp, path)
 }
@@ -354,6 +401,50 @@ mod tests {
         assert!(is_stale(&s, now));
         s.status = TaskStatus::Success;
         assert!(!is_stale(&s, now));
+    }
+
+    /// Review fix #2: the owner wrote again after we read: do not overwrite its state.
+    #[test]
+    fn interrupt_if_unchanged_skips_a_changed_state() {
+        let (_d, p, store) = setup();
+        let mut seen = state("t8", p.path());
+        seen.heartbeat_at = 100;
+        store.save(&seen).unwrap();
+        let mut fresh = seen.clone();
+        fresh.heartbeat_at = 200;
+        store.save(&fresh).unwrap();
+        let out = store.interrupt_if_unchanged(&seen).unwrap();
+        assert_eq!(out.status, TaskStatus::Running);
+        assert_eq!(out.heartbeat_at, 200);
+        assert_eq!(
+            store.load("t8").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+        // Unchanged since we read it: now it is interrupted.
+        let out = store.interrupt_if_unchanged(&fresh).unwrap();
+        assert_eq!(out.status, TaskStatus::Interrupted);
+    }
+
+    #[test]
+    fn stale_watch_needs_a_steady_stale_heartbeat() {
+        let (_d, p, _store) = setup();
+        let now = 10_000;
+        let mut s = state("t", p.path());
+        s.heartbeat_at = now - 120;
+        let mut quick = StaleWatch::new(std::time::Duration::ZERO);
+        assert!(quick.dead(&s, now));
+        let mut slow = StaleWatch::new(std::time::Duration::from_millis(150));
+        assert!(!slow.dead(&s, now));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // A new heartbeat restarts the observation, even if it is stale too.
+        let mut moved = s.clone();
+        moved.heartbeat_at = now - 100;
+        assert!(!slow.dead(&moved, now));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(slow.dead(&moved, now));
+        // A fresh heartbeat is never dead.
+        moved.heartbeat_at = now;
+        assert!(!slow.dead(&moved, now));
     }
 
     #[test]

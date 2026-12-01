@@ -199,7 +199,7 @@ codegraph 執行檔會自動偵測：先找 PATH，再找 Windows 的 `%LOCALAPP
 
 每個 client session 會各自啟動一個 llm-bridge 程序。Strata 一次只處理一個請求，其他請求會排隊。多個任務同時跑時，請求會輪流處理，Strata 的 prefix cache 不會因此被洗掉（實測過）。同一個 session 內，同一個專案的任務會依序執行。
 
-執行中的任務每 15 秒會在狀態檔寫一次 heartbeat。因此另一個 client 的 `await_task`、`llm-bridge wait` 都能等它結束。只有 heartbeat 超過 60 秒沒更新，也就是跑它的程序已經不在了，任務才會被標成 `interrupted`。要取消任務，只能從啟動它的那個 client 取消。
+執行中的任務每 15 秒會在狀態檔寫一次 heartbeat。因此另一個 client 的 `await_task`、`llm-bridge wait` 都能等它結束。heartbeat 超過 60 秒沒更新時，等待的一方還會再觀察 20 秒，確認 heartbeat 一直沒恢復，才判定跑它的程序已經不在，把任務標成 `interrupted`。這段觀察期是為了避免電腦睡眠喚醒後，把還活著的任務誤判成中斷。要取消任務，只能從啟動它的那個 client 取消。
 
 ## 疑難排解
 

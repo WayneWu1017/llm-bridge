@@ -15,8 +15,8 @@ use crate::llm::ChatBackend;
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::sandbox::Sandbox;
 use crate::store::{
-    HEARTBEAT_SECS, RevertReport, TaskId, TaskState, TaskStatus, TaskStore, is_stale, new_task_id,
-    now_secs,
+    HEARTBEAT_SECS, RevertReport, STALE_CONFIRM_SECS, StaleWatch, TaskId, TaskState, TaskStatus,
+    TaskStore, is_stale, new_task_id, now_secs,
 };
 use crate::verify::{resolve_env, resolve_verify};
 
@@ -68,6 +68,8 @@ struct Inner {
     tasks: Mutex<HashMap<TaskId, Handle>>,
     project_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     heartbeat: Duration,
+    /// How long a waiter watches a stale heartbeat before declaring the task dead.
+    stale_confirm: Duration,
 }
 
 struct Handle {
@@ -76,9 +78,15 @@ struct Handle {
     cancel: CancellationToken,
 }
 
-/// The last state written to disk. Every write goes through its lock, so a heartbeat
+/// The last state meant for disk. Every write goes through its lock, so a heartbeat
 /// can never land after (and overwrite) the final state.
-type Slot = Arc<Mutex<TaskState>>;
+type Slot = Arc<Mutex<Persisted>>;
+
+struct Persisted {
+    state: TaskState,
+    /// False when the last save failed; the heartbeat keeps retrying until it succeeds.
+    saved: bool,
+}
 
 /// What `cancel` found or did.
 #[derive(Debug)]
@@ -111,8 +119,17 @@ impl TaskManager {
                 tasks: Mutex::new(HashMap::new()),
                 project_locks: Mutex::new(HashMap::new()),
                 heartbeat: Duration::from_secs(HEARTBEAT_SECS),
+                stale_confirm: Duration::from_secs(STALE_CONFIRM_SECS),
             }),
         }
+    }
+
+    /// Change how long a stale heartbeat is watched before a task counts as dead (tests).
+    pub fn with_stale_confirm(mut self, confirm: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_stale_confirm before the manager is shared")
+            .stale_confirm = confirm;
+        self
     }
 
     /// Change the heartbeat interval (tests). Call before delegating anything.
@@ -143,7 +160,10 @@ impl TaskManager {
             progress: None,
         };
         self.inner.store.save(&state).map_err(|e| e.to_string())?;
-        let slot: Slot = Arc::new(Mutex::new(state.clone()));
+        let slot: Slot = Arc::new(Mutex::new(Persisted {
+            state: state.clone(),
+            saved: true,
+        }));
         let (tx, rx) = watch::channel(state.clone());
         let cancel = CancellationToken::new();
         let limits = &self.inner.config.limits;
@@ -340,16 +360,34 @@ Changes made so far are kept; use revert_task to undo them.",
         state
     }
 
-    /// Wait for a task another process runs, by polling its state file.
+    /// Wait for a task another process runs, by polling its state file. A stale
+    /// heartbeat must stay unchanged for `stale_confirm` before the task counts as dead.
     async fn wait_foreign(&self, id: &str, wait_secs: u64) -> Result<TaskState, String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        let mut last = self
+            .inner
+            .store
+            .load(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown task id '{id}'"))?;
+        let mut watch = StaleWatch::new(self.inner.stale_confirm);
         loop {
-            let state = self.load_foreign(id)?;
-            if state.status.is_finished() || tokio::time::Instant::now() >= deadline {
-                return Ok(state);
+            if !last.status.is_finished() && watch.dead(&last, now_secs()) {
+                last = self
+                    .inner
+                    .store
+                    .interrupt_if_unchanged(&last)
+                    .map_err(|e| e.to_string())?;
+            }
+            if last.status.is_finished() || tokio::time::Instant::now() >= deadline {
+                return Ok(last);
             }
             tokio::time::sleep(Duration::from_secs(1).min(deadline - tokio::time::Instant::now()))
                 .await;
+            // A read can race with the owner's write; keep the last good state.
+            if let Ok(Some(s)) = self.inner.store.load(id) {
+                last = s;
+            }
         }
     }
 
@@ -370,7 +408,11 @@ Changes made so far are kept; use revert_task to undo them.",
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("unknown task id '{id}'"))?;
         if is_stale(&state, now_secs()) {
-            return self.inner.store.interrupt(state).map_err(|e| e.to_string());
+            return self
+                .inner
+                .store
+                .interrupt_if_unchanged(&state)
+                .map_err(|e| e.to_string());
         }
         Ok(state)
     }
@@ -390,30 +432,39 @@ impl Inner {
     /// Record a status change: on disk (with a fresh heartbeat) and for waiters.
     fn publish(&self, slot: &Slot, tx: &watch::Sender<TaskState>, state: &TaskState) {
         let mut stored = slot.lock().unwrap();
-        *stored = TaskState {
+        stored.state = TaskState {
             heartbeat_at: now_secs(),
             ..state.clone()
         };
-        if let Err(e) = self.store.save(&stored) {
-            tracing::warn!("cannot persist task {}: {e}", state.id);
-        }
+        stored.saved = match self.store.save(&stored.state) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("cannot persist task {} (will retry): {e}", state.id);
+                false
+            }
+        };
         let _ = tx.send(state.clone());
     }
 }
 
 /// Rewrite an unfinished task's state every `inner.heartbeat`, with its progress, so
-/// other processes can tell it is alive. Stops once the task has ended.
+/// other processes can tell it is alive. Once the task has ended it only retries a
+/// final state whose save failed, then stops.
 async fn heartbeat(inner: Arc<Inner>, slot: Slot, sink: ProgressSink) {
     loop {
         tokio::time::sleep(inner.heartbeat).await;
         let mut stored = slot.lock().unwrap();
-        if stored.status.is_finished() {
+        let finished = stored.state.status.is_finished();
+        if finished && stored.saved {
             return;
         }
-        stored.heartbeat_at = now_secs();
-        stored.progress = Some(sink.get());
-        if let Err(e) = inner.store.save(&stored) {
-            tracing::warn!("cannot write heartbeat for task {}: {e}", stored.id);
+        if !finished {
+            stored.state.heartbeat_at = now_secs();
+            stored.state.progress = Some(sink.get());
+        }
+        match inner.store.save(&stored.state) {
+            Ok(()) => stored.saved = true,
+            Err(e) => tracing::warn!("cannot write state of task {}: {e}", stored.state.id),
         }
     }
 }
@@ -566,6 +617,10 @@ mod tests {
         let e = env(Arc::new(ScriptedBackend::new(vec![])));
         let p = git_project();
         foreign(&e.store, "deadbeef", p.path(), now_secs() - 120);
+        let e = Env {
+            mgr: e.mgr.with_stale_confirm(Duration::ZERO),
+            ..e
+        };
         let s = e.mgr.wait("deadbeef", 1).await.unwrap();
         assert_eq!(s.status, TaskStatus::Interrupted);
         assert!(s.report.unwrap().contains("revert_task"));
@@ -836,5 +891,57 @@ mod tests {
     async fn cancel_unknown_is_error() {
         let e = env(Arc::new(ScriptedBackend::new(vec![])));
         assert!(e.mgr.cancel("nope").await.is_err());
+    }
+
+    /// Review fix #3: a final state whose save failed is written by the next heartbeat.
+    #[tokio::test]
+    async fn heartbeat_retries_unsaved_final_state() {
+        let mut e = env(Arc::new(ScriptedBackend::new(vec![])));
+        e.mgr = e.mgr.with_heartbeat(Duration::from_millis(50));
+        let mgr = e.mgr.clone();
+        let p = git_project();
+        let state = TaskState {
+            id: "u1".into(),
+            project_root: p.path().into(),
+            task: "x".into(),
+            status: TaskStatus::Success,
+            report: Some("done".into()),
+            pid: std::process::id(),
+            created_at: 0,
+            heartbeat_at: now_secs(),
+            progress: None,
+        };
+        let slot: Slot = Arc::new(Mutex::new(Persisted {
+            state,
+            saved: false,
+        }));
+        let (sink, _rx) = ProgressSink::new(Progress::default());
+        tokio::spawn(heartbeat(mgr.inner.clone(), slot.clone(), sink));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let disk = e.store.load("u1").unwrap().expect("final state written");
+        assert_eq!(disk.status, TaskStatus::Success);
+        assert!(slot.lock().unwrap().saved);
+    }
+
+    /// Review fix #2: a heartbeat that resumes (e.g. after sleep) keeps the task alive.
+    #[tokio::test]
+    async fn await_foreign_survives_resumed_heartbeat() {
+        let mut e = env(Arc::new(ScriptedBackend::new(vec![])));
+        e.mgr = e.mgr.with_stale_confirm(Duration::from_secs(1));
+        let p = git_project();
+        foreign(&e.store, "f5", p.path(), now_secs() - 120);
+        let store = e.store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut s = store.load("f5").unwrap().unwrap();
+            s.heartbeat_at = now_secs();
+            store.save(&s).unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            s.status = TaskStatus::Success;
+            s.report = Some("done".into());
+            store.save(&s).unwrap();
+        });
+        let s = e.mgr.wait("f5", 10).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Success);
     }
 }
