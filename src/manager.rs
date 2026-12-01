@@ -9,19 +9,46 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::CodegraphPool;
-use crate::config::{Config, ProjectConfig};
+use crate::config::{Config, Limits, ProjectConfig};
 use crate::harness::{TaskInput, run_task};
 use crate::llm::ChatBackend;
+use crate::progress::{Phase, Progress, ProgressSink};
 use crate::sandbox::Sandbox;
 use crate::store::{RevertReport, TaskId, TaskState, TaskStatus, TaskStore, new_task_id, now_secs};
 use crate::verify::{resolve_env, resolve_verify};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DelegateRequest {
     pub project_root: PathBuf,
     pub task: String,
     pub files: Vec<String>,
     pub verify: Option<String>,
+    /// `none` / `low` / `medium` / `high`; None = the config default.
+    pub reasoning: Option<String>,
+    pub max_tool_calls: Option<u32>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// The task's tool-call and time limits: requested values clamped to the global ones.
+pub fn effective_limits(
+    req_calls: Option<u32>,
+    req_secs: Option<u64>,
+    limits: &Limits,
+) -> (u32, u64) {
+    let calls = req_calls.map_or(limits.max_tool_calls, |c| {
+        c.clamp(1, limits.max_tool_calls.max(1))
+    });
+    let floor = 60.min(limits.task_timeout_secs);
+    let secs = req_secs.map_or(limits.task_timeout_secs, |s| {
+        s.clamp(floor, limits.task_timeout_secs)
+    });
+    (calls, secs)
+}
+
+/// The task's level, else the config's; an empty config value means "send nothing".
+pub fn effective_reasoning(req: Option<&str>, config: &str) -> Option<String> {
+    req.map(String::from)
+        .or_else(|| (!config.is_empty()).then(|| config.to_string()))
 }
 
 #[derive(Clone)]
@@ -41,6 +68,7 @@ struct Inner {
 
 struct Handle {
     state: watch::Receiver<TaskState>,
+    progress: watch::Receiver<Progress>,
     cancel: CancellationToken,
 }
 
@@ -85,10 +113,21 @@ impl TaskManager {
         self.inner.store.save(&state).map_err(|e| e.to_string())?;
         let (tx, rx) = watch::channel(state.clone());
         let cancel = CancellationToken::new();
+        let limits = &self.inner.config.limits;
+        let (max_tool_calls, timeout_secs) =
+            effective_limits(req.max_tool_calls, req.timeout_secs, limits);
+        let (sink, progress_rx) = ProgressSink::new(Progress {
+            phase: Phase::Queued,
+            max_tool_calls,
+            max_verify_attempts: limits.max_verify_attempts,
+            timeout_secs,
+            ..Progress::default()
+        });
         self.inner.tasks.lock().unwrap().insert(
             id.clone(),
             Handle {
                 state: rx,
+                progress: progress_rx,
                 cancel: cancel.clone(),
             },
         );
@@ -100,6 +139,12 @@ impl TaskManager {
             files: req.files,
             verify,
             verify_env: resolve_env(&project),
+            reasoning_effort: effective_reasoning(
+                req.reasoning.as_deref(),
+                &self.inner.config.llm.reasoning_effort,
+            ),
+            max_tool_calls,
+            timeout_secs,
         };
         let inner = self.inner.clone();
         let lock = self.project_lock(&root);
@@ -118,6 +163,10 @@ impl TaskManager {
                 }
             };
             state.status = TaskStatus::Running;
+            sink.update(|p| {
+                p.phase = Phase::Starting;
+                p.started_at = now_secs();
+            });
             inner.publish(&tx, &state);
 
             // Run in its own task so a panic surfaces as a JoinError instead of a
@@ -134,6 +183,7 @@ impl TaskManager {
                     &worker.store,
                     &log_path,
                     cancel,
+                    sink,
                 )
                 .await
             });
@@ -200,6 +250,16 @@ Changes made so far are kept; use revert_task to undo them.",
             .map_err(|e| e.to_string())
     }
 
+    /// Live progress of a task started by this process.
+    pub fn progress(&self, id: &str) -> Option<Progress> {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|h| h.progress.borrow().clone())
+    }
+
     /// Unfinished tasks started by this process.
     pub fn active(&self) -> Vec<TaskState> {
         self.inner
@@ -262,6 +322,8 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Limits;
+    use crate::progress::Phase;
     use crate::store::TaskStatus;
     use crate::testing::{ScriptedBackend, git_project, tool_turn};
     use serde_json::json;
@@ -297,6 +359,7 @@ mod tests {
             task: "change hello".into(),
             files: vec![],
             verify: None,
+            ..Default::default()
         }
     }
 
@@ -485,5 +548,56 @@ mod tests {
         assert!(s.report.unwrap().contains("internal error"));
         assert_eq!(store.load(&id).unwrap().unwrap().status, TaskStatus::Error);
         assert!(mgr.active().is_empty());
+    }
+
+    #[test]
+    fn effective_limits_clamps() {
+        let l = Limits {
+            max_tool_calls: 40,
+            task_timeout_secs: 1800,
+            ..Limits::default()
+        };
+        assert_eq!(effective_limits(None, None, &l), (40, 1800));
+        assert_eq!(effective_limits(Some(0), Some(5), &l), (1, 60));
+        assert_eq!(effective_limits(Some(99), Some(99999), &l), (40, 1800));
+        assert_eq!(effective_limits(Some(15), Some(600), &l), (15, 600));
+        let tiny = Limits {
+            task_timeout_secs: 30,
+            ..l.clone()
+        };
+        assert_eq!(effective_limits(None, Some(120), &tiny), (40, 30));
+    }
+
+    #[test]
+    fn effective_reasoning_rules() {
+        assert_eq!(
+            effective_reasoning(Some("low"), "medium").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            effective_reasoning(None, "medium").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(effective_reasoning(None, ""), None);
+    }
+
+    #[tokio::test]
+    async fn queued_task_shows_queued_phase() {
+        let b = Arc::new(
+            ScriptedBackend::new(vec![
+                tool_turn("finish", json!({"summary": "a"})),
+                tool_turn("finish", json!({"summary": "b"})),
+            ])
+            .with_delay(Duration::from_millis(400)),
+        );
+        let e = env(b);
+        let p = git_project();
+        let a = e.mgr.delegate(req(p.path())).await.unwrap();
+        let c = e.mgr.delegate(req(p.path())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(e.mgr.progress(&c).unwrap().phase, Phase::Queued);
+        assert!(e.mgr.progress(&a).unwrap().started_at > 0);
+        e.mgr.wait(&a, 10).await.unwrap();
+        e.mgr.wait(&c, 10).await.unwrap();
     }
 }

@@ -4,6 +4,7 @@ pub mod harness;
 pub mod init;
 pub mod llm;
 pub mod manager;
+pub mod progress;
 pub mod prompt;
 pub mod report;
 pub mod sandbox;

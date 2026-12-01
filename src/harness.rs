@@ -9,11 +9,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::{self, CodegraphClient};
 use crate::config::Limits;
-use crate::llm::{ChatBackend, ChatMessage, ChatRequest, ToolDef};
+use crate::llm::{ChatBackend, ChatMessage, ChatRequest, StreamPhase, ToolDef};
+use crate::progress::{Phase, ProgressSink};
 use crate::prompt::{system_prompt, task_message};
 use crate::report::{RunStats, compute_changes, render};
 use crate::sandbox::Sandbox;
-use crate::store::{TaskId, TaskRecorder, TaskStatus, TaskStore};
+use crate::store::{TaskId, TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::grep::grep;
 use crate::tools::read::{list_dir, read_file};
 use crate::tools::truncate_output;
@@ -31,6 +32,11 @@ pub struct TaskInput {
     pub verify: Option<String>,
     /// Extra environment for the verify command (the project's `[env]`, expanded).
     pub verify_env: Vec<(String, String)>,
+    /// Sent as `reasoning_effort` with every model request.
+    pub reasoning_effort: Option<String>,
+    /// This task's limits (already clamped to the global ones).
+    pub max_tool_calls: u32,
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +105,7 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)] // each is a distinct dependency of one task run
 pub async fn run_task(
     backend: &dyn ChatBackend,
     input: TaskInput,
@@ -107,7 +114,17 @@ pub async fn run_task(
     store: &TaskStore,
     log_path: &Path,
     cancel: CancellationToken,
+    progress: ProgressSink,
 ) -> HarnessOutcome {
+    progress.update(|p| {
+        p.phase = Phase::Starting;
+        p.max_tool_calls = input.max_tool_calls;
+        p.max_verify_attempts = limits.max_verify_attempts;
+        p.timeout_secs = input.timeout_secs;
+        if p.started_at == 0 {
+            p.started_at = now_secs();
+        }
+    });
     let sb = match Sandbox::new(&input.project_root) {
         Ok(sb) => sb,
         Err(e) => {
@@ -137,6 +154,7 @@ pub async fn run_task(
         stats: RunStats::default(),
         last_verify: None,
         note: String::new(),
+        progress,
     };
     let started = Instant::now();
     let status = run.drive(backend, &input, limits, &cancel, started).await;
@@ -163,6 +181,7 @@ struct Run {
     stats: RunStats,
     last_verify: Option<VerifyResult>,
     note: String,
+    progress: ProgressSink,
 }
 
 impl Run {
@@ -182,13 +201,23 @@ impl Run {
             ChatMessage::system(system_prompt(self.codegraph.is_some())),
             ChatMessage::user(task_message(&input.task, &input.files)),
         ];
-        let budget = Duration::from_secs(limits.task_timeout_secs);
+        let budget = Duration::from_secs(input.timeout_secs);
+        let sink = self.progress.clone();
+        let on_delta = move |p: StreamPhase| {
+            sink.update(|g| {
+                g.phase = match p {
+                    StreamPhase::Thinking => Phase::ModelThinking,
+                    StreamPhase::Writing => Phase::ModelWriting,
+                };
+                g.turn_output_tokens += 1;
+            })
+        };
 
         for round in 0.. {
             if cancel.is_cancelled() {
                 return TaskStatus::Cancelled;
             }
-            if self.stats.tool_calls >= limits.max_tool_calls {
+            if self.stats.tool_calls >= input.max_tool_calls {
                 self.note = format!(
                     "stopped after {} tool calls without finishing",
                     self.stats.tool_calls
@@ -200,12 +229,19 @@ impl Run {
                 return TaskStatus::GaveUp;
             }
             let request_len = messages.len();
+            self.progress.update(|p| {
+                p.model_turns += 1;
+                p.phase = Phase::ModelThinking;
+                p.turn_output_tokens = 0;
+            });
+            let request = ChatRequest {
+                messages: &messages,
+                tools: &tools,
+                reasoning_effort: input.reasoning_effort.as_deref(),
+            };
             let outcome = tokio::select! {
                 _ = cancel.cancelled() => return TaskStatus::Cancelled,
-                r = backend.chat(
-                    ChatRequest { messages: &messages, tools: &tools, reasoning_effort: None },
-                    &|_| {},
-                ) => r,
+                r = backend.chat(request, &on_delta) => r,
             };
             let outcome = match outcome {
                 Ok(o) => o,
@@ -216,12 +252,16 @@ impl Run {
             };
             self.stats.prompt_tokens += outcome.prompt_tokens;
             self.stats.completion_tokens += outcome.completion_tokens;
+            let context = outcome.prompt_tokens;
+            self.progress.update(|p| p.context_tokens = context);
             let calls = outcome.message.tool_calls.clone().unwrap_or_default();
             messages.push(outcome.message);
 
             let mut logged = Vec::new();
             if calls.is_empty() {
                 self.stats.tool_calls += 1;
+                let n = self.stats.tool_calls;
+                self.progress.update(|p| p.tool_calls = n);
                 messages.push(ChatMessage::user(NUDGE));
             }
             let mut finished = None;
@@ -232,6 +272,8 @@ impl Run {
                 .chain(calls.iter().filter(|c| c.function.name == "finish"));
             for call in ordered {
                 self.stats.tool_calls += 1;
+                let n = self.stats.tool_calls;
+                self.progress.update(|p| p.tool_calls = n);
                 let result = if call.function.name == "finish" {
                     match self
                         .finish(&call.function.arguments, input, limits, started, cancel)
@@ -244,6 +286,11 @@ impl Run {
                         FinishOutcome::Retry(feedback) => feedback,
                     }
                 } else {
+                    let label = tool_label(&call.function.name, &call.function.arguments);
+                    self.progress.update(|p| {
+                        p.phase = Phase::Tool(label.clone());
+                        p.last_tool = Some(label);
+                    });
                     tokio::select! {
                         _ = cancel.cancelled() => return TaskStatus::Cancelled,
                         r = self.dispatch(&call.function.name, &call.function.arguments) => r,
@@ -289,15 +336,18 @@ impl Run {
         let Some(cmd) = input.verify.as_deref() else {
             return FinishOutcome::Done(TaskStatus::Success);
         };
-        let remaining = Duration::from_secs(limits.task_timeout_secs)
+        let remaining = Duration::from_secs(input.timeout_secs)
             .saturating_sub(started.elapsed())
             .max(Duration::from_secs(10));
+        self.progress.update(|p| p.phase = Phase::Verify);
         let result =
             run_verify_cancellable(cmd, self.sb.root(), remaining, cancel, &input.verify_env).await;
         if cancel.is_cancelled() {
             return FinishOutcome::Done(TaskStatus::Cancelled);
         }
         self.stats.verify_attempts += 1;
+        let attempts = self.stats.verify_attempts;
+        self.progress.update(|p| p.verify_attempts = attempts);
         let passed = result.passed;
         let feedback = format!(
             "Verification `{cmd}` failed. Fix the problem, then call finish again.\n{}",
@@ -388,6 +438,17 @@ enum FinishOutcome {
     Retry(String),
 }
 
+/// `name path` when the call has a string `path` argument, else just `name`.
+fn tool_label(name: &str, raw_args: &str) -> String {
+    let path = serde_json::from_str::<serde_json::Value>(raw_args)
+        .ok()
+        .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from));
+    match path {
+        Some(p) => format!("{name} {p}"),
+        None => name.to_string(),
+    }
+}
+
 fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -406,6 +467,7 @@ fn opt_usize(args: &serde_json::Value, key: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::llm::{ChatOutcome, LlmError};
+    use crate::progress::{Progress, ProgressSink};
     use crate::testing::{ScriptedBackend, git_project, raw_tool_turn, text_turn, tool_turn};
     use serde_json::json;
 
@@ -437,6 +499,9 @@ mod tests {
             files: vec!["src/a.txt".into()],
             verify: verify.map(String::from),
             verify_env: Vec::new(),
+            reasoning_effort: None,
+            max_tool_calls: 40,
+            timeout_secs: 60,
         }
     }
 
@@ -455,16 +520,31 @@ mod tests {
         verify: Option<&str>,
         limits: Limits,
     ) -> HarnessOutcome {
-        run_task(
+        run_input(e, backend, input(e, verify), limits).await.0
+    }
+
+    /// Runs `input` with the task limits taken from `limits`; returns the final progress too.
+    async fn run_input(
+        e: &Env,
+        backend: &ScriptedBackend,
+        mut input: TaskInput,
+        limits: Limits,
+    ) -> (HarnessOutcome, Progress) {
+        input.max_tool_calls = limits.max_tool_calls;
+        input.timeout_secs = limits.task_timeout_secs;
+        let (sink, _rx) = ProgressSink::new(Progress::default());
+        let out = run_task(
             backend,
-            input(e, verify),
+            input,
             &limits,
             None,
             &e.store,
             &e.log,
             CancellationToken::new(),
+            sink.clone(),
         )
-        .await
+        .await;
+        (out, sink.get())
     }
 
     fn edit_then_finish() -> Vec<Result<ChatOutcome, LlmError>> {
@@ -655,6 +735,7 @@ mod tests {
             &e.store,
             &e.log,
             cancel,
+            ProgressSink::new(Progress::default()).0,
         )
         .await;
         assert_eq!(out.status, TaskStatus::Cancelled);
@@ -685,6 +766,7 @@ mod tests {
             &e.store,
             &e.log,
             cancel,
+            ProgressSink::new(Progress::default()).0,
         )
         .await;
         assert_eq!(out.status, TaskStatus::Cancelled, "{}", out.report);
@@ -740,5 +822,58 @@ mod tests {
                 "finish"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn task_reasoning_reaches_backend() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let mut inp = input(&e, None);
+        inp.reasoning_effort = Some("low".into());
+        run_input(&e, &b, inp, limits()).await;
+        let efforts = b.efforts.lock().unwrap().clone();
+        assert_eq!(efforts.len(), 3);
+        assert!(
+            efforts.iter().all(|x| x.as_deref() == Some("low")),
+            "{efforts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_tool_limit_is_used() {
+        let e = env();
+        let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+        let b = ScriptedBackend::new(vec![
+            read(),
+            read(),
+            read(),
+            tool_turn("finish", json!({"summary": "x"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert_eq!(b.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn progress_tracks_turns_and_tools() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let (out, p) = run_input(&e, &b, input(&e, Some("exit 0")), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        assert_eq!(p.model_turns, 2);
+        assert_eq!(p.tool_calls, 2);
+        assert_eq!(p.verify_attempts, 1);
+        assert_eq!(p.max_tool_calls, 40);
+        assert_eq!(p.last_tool.as_deref(), Some("edit_file src/a.txt"));
+        assert_eq!(p.turn_output_tokens, 2);
+        assert_eq!(p.context_tokens, 100);
     }
 }

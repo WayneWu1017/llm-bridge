@@ -112,6 +112,7 @@ impl Bridge {
             task: p.task,
             files: p.files.unwrap_or_default(),
             verify: p.verify,
+            ..Default::default()
         };
         let id = match self.manager.delegate(req).await {
             Ok(id) => id,
