@@ -17,6 +17,44 @@ pub fn resolve_verify(param: Option<&str>, project: &ProjectConfig) -> Option<St
         .or_else(|| project.verify.as_deref().and_then(non_blank))
 }
 
+/// Replace each `${NAME}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`) with `lookup(NAME)`, or ""
+/// when it is unset. Anything else, including a lone `$` or an unclosed `${`, stays as is.
+pub fn expand_env(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let name_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let name = &after[..name_len];
+        let valid = after[name_len..].starts_with('}')
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        if valid {
+            out.push_str(&lookup(name).unwrap_or_default());
+            rest = &after[name_len + 1..];
+        } else {
+            out.push_str("${");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The project's `[env]`, expanded against llm-bridge's own environment, sorted by key.
+pub fn resolve_env(project: &ProjectConfig) -> Vec<(String, String)> {
+    project
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), expand_env(v, |n| std::env::var(n).ok())))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyResult {
     pub passed: bool,
@@ -27,8 +65,13 @@ pub struct VerifyResult {
 }
 
 /// `cmd /C` on Windows, `sh -c` elsewhere, with `cwd` as working directory.
-pub async fn run_verify(cmd: &str, cwd: &Path, timeout: Duration) -> VerifyResult {
-    run_verify_cancellable(cmd, cwd, timeout, &CancellationToken::new()).await
+pub async fn run_verify(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> VerifyResult {
+    run_verify_cancellable(cmd, cwd, timeout, &CancellationToken::new(), env).await
 }
 
 /// Like [`run_verify`], but `cancel` stops the command (whole process tree) early.
@@ -37,8 +80,10 @@ pub async fn run_verify_cancellable(
     cwd: &Path,
     timeout: Duration,
     cancel: &CancellationToken,
+    env: &[(String, String)],
 ) -> VerifyResult {
     let mut command = shell_command(cmd);
+    command.envs(env.iter().map(|(k, v)| (k, v)));
     command
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -151,6 +196,7 @@ mod tests {
     fn project(verify: Option<&str>) -> ProjectConfig {
         ProjectConfig {
             verify: verify.map(String::from),
+            ..Default::default()
         }
     }
 
@@ -183,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn passing_command() {
         let d = tempfile::tempdir().unwrap();
-        let r = run_verify("exit 0", d.path(), Duration::from_secs(30)).await;
+        let r = run_verify("exit 0", d.path(), Duration::from_secs(30), &[]).await;
         assert!(r.passed);
         assert_eq!(r.exit_code, Some(0));
         assert!(!r.timed_out);
@@ -197,7 +243,7 @@ mod tests {
         } else {
             "for i in $(seq 1 50); do echo line $i; done; exit 1"
         };
-        let r = run_verify(cmd, d.path(), Duration::from_secs(30)).await;
+        let r = run_verify(cmd, d.path(), Duration::from_secs(30), &[]).await;
         assert!(!r.passed);
         assert_eq!(r.exit_code, Some(1));
         let lines: Vec<&str> = r.tail.lines().collect();
@@ -216,7 +262,7 @@ mod tests {
             "test -f marker.txt"
         };
         assert!(
-            run_verify(cmd, d.path(), Duration::from_secs(30))
+            run_verify(cmd, d.path(), Duration::from_secs(30), &[])
                 .await
                 .passed
         );
@@ -231,7 +277,7 @@ mod tests {
             "sleep 10"
         };
         let start = std::time::Instant::now();
-        let r = run_verify(cmd, d.path(), Duration::from_millis(300)).await;
+        let r = run_verify(cmd, d.path(), Duration::from_millis(300), &[]).await;
         assert!(r.timed_out);
         assert!(!r.passed);
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -246,12 +292,44 @@ mod tests {
         } else {
             "sh -c 'sleep 2; echo x > after.txt'"
         };
-        let r = run_verify(cmd, d.path(), Duration::from_millis(300)).await;
+        let r = run_verify(cmd, d.path(), Duration::from_millis(300), &[]).await;
         assert!(r.timed_out);
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(
             !d.path().join("after.txt").exists(),
             "grandchild survived the timeout"
         );
+    }
+
+    #[test]
+    fn expand_env_cases() {
+        let lookup = |k: &str| (k == "A").then(|| "1".to_string());
+        assert_eq!(expand_env("x${A}y", lookup), "x1y");
+        assert_eq!(expand_env("${MISSING}", lookup), "");
+        assert_eq!(expand_env("$A ${ bad} ${A", lookup), "$A ${ bad} ${A");
+        assert_eq!(expand_env("${A}${A}", lookup), "11");
+    }
+
+    #[tokio::test]
+    async fn verify_sees_env() {
+        let d = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            r#"if "%LB_TEST%"=="ok" (exit 0) else (exit 1)"#
+        } else {
+            r#"test "$LB_TEST" = ok"#
+        };
+        let env = vec![("LB_TEST".to_string(), "ok".to_string())];
+        let r = run_verify(cmd, d.path(), Duration::from_secs(30), &env).await;
+        assert!(r.passed, "{r:?}");
+    }
+
+    #[test]
+    fn resolve_env_expands_from_process_env() {
+        let mut p = project(None);
+        p.env.insert("B".into(), "pre;${PATH}".into());
+        let env = resolve_env(&p);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "B");
+        assert_eq!(env[0].1, format!("pre;{}", std::env::var("PATH").unwrap()));
     }
 }

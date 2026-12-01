@@ -11,7 +11,7 @@
 
 雲端 agent 只要交代一句話，地端模型會自己找 context、直接改檔、跑驗證，最後回傳一份精簡報告：狀態、改了哪些檔、驗證結果、一段說明。雲端不用把 code 讀進來再寫出去。
 
-設計文件：[`docs/superpowers/specs/2026-11-30-local-llm-mcp-design.md`](docs/superpowers/specs/2026-11-30-local-llm-mcp-design.md)
+設計文件：[`docs/superpowers/specs/`](docs/superpowers/specs/)（本體、單一專案 init、委派調校）
 
 ## 安裝
 
@@ -42,6 +42,32 @@ verify = "cargo check && cargo test --quiet"
 
 驗證指令的優先順序：`delegate_task` 的 `verify` 參數 → `.llm-bridge.toml` → 不驗證（報告會標示 unverified）。
 
+client 啟動得比工具安裝早，導致 verify 拿到舊的 PATH 時，可以在 `.llm-bridge.toml` 加上 `[env]`。這些環境變數只套用到 verify 指令。`${NAME}` 會換成 llm-bridge 自己看到的值，沒有這個變數就換成空字串：
+
+```toml
+verify = "cd mobile && flutter test"
+
+[env]
+PATH = 'C:\Users\me\flutter\bin;${PATH}'   # 單引號：反斜線照字面
+```
+
+## thinking 等級（速度與品質）
+
+Strata 預設會讓模型想到最長（等同 `high`），有時候光是決定下一步要做什麼，就要想好幾分鐘。llm-bridge 預設送 `reasoning_effort = "medium"`。在全域設定的 `[llm]` 可以改，雲端 agent 也可以在每次 `delegate_task` 用 `reasoning` 參數個別指定。
+
+2026-12-01 的實測：兩道題各跑 3 次，用自動測試評分（cron 解析器 250 個案例、算式求值器 392 個案例）。
+
+| 設定 | 全對 | 平均輸出 tokens | 平均耗時 |
+|---|---|---|---|
+| Strata 預設（high） | 6/6 | ~25,000 | ~430s |
+| `medium`（llm-bridge 預設） | 6/6 | 3,700–5,500 | 50–76s |
+| `low` | 6/6 | 3,100–4,400 | 40–60s |
+| `none` | 4/6 | 1,200–2,400 | 16–33s |
+
+`none` 錯得比較多，不建議使用。**升級注意：** 舊的設定檔沒有寫 `reasoning_effort` 時也會套用 `medium`。想維持舊行為就設成 `"high"`；server 不接受這個欄位時設成 `""`，就不會送出。
+
+請求一律以串流方式送出。Strata 的代理會切斷超過 5 分鐘的非串流請求，回傳 HTTP 502；改用串流後，長時間的回答也不受影響。`request_timeout_secs` 現在的意思是「模型多久沒送任何資料就放棄」。
+
 ## 單一專案一鍵設定（建議）
 
 不是每個專案都適合交給地端模型，所以 llm-bridge 一律逐專案啟用，**不寫任何全域設定**。在專案裡執行：
@@ -58,9 +84,9 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
 | Client | 檔案 | 內容 |
 |---|---|---|
 | Claude Code | `.mcp.json` | 註冊 `llm-bridge` |
-| Claude Code | `.claude/settings.local.json` | 預設啟用這個 server，並允許它的工具直接呼叫（不進 git，只影響你自己） |
+| Claude Code | `.claude/settings.local.json` | 預設啟用這個 server，允許它的工具和 `llm-bridge wait` 直接執行（不進 git，只影響你自己） |
 | Claude Code | `CLAUDE.md` | 委派說明段落 |
-| Codex | `.codex/config.toml` | `[mcp_servers.llm-bridge]` |
+| Codex | `.codex/config.toml` | `[mcp_servers.llm-bridge]`，並設 `default_tools_approval_mode = "approve"`（沒有這行時，`codex exec` 會拒絕呼叫 llm-bridge 的工具） |
 | Codex / Antigravity | `AGENTS.md` | 委派說明段落 |
 | Antigravity CLI | `.agents/plugins/llm-bridge/` | 工作區 plugin（`plugin.json` + `mcp_config.json`） |
 | 共用 | `.llm-bridge.toml` | `verify` 指令 |
@@ -69,7 +95,9 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
 - **不破壞既有內容：** 既有設定裡的其他 server、TOML 註解、說明檔原本的文字都會保留。任何一個檔案解析失敗，就整個中止，一個檔案都不寫。`uninit` 後專案會回到 init 前的狀態，只有一個例外：JSON 檔如果原本不是 2 格縮排，會被重新排版。
 - **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。
 - **Codex：** 要在 Codex 把這個專案設為 trusted，`.codex/config.toml` 才會生效。
+- **Claude Code：** 專案也要先被信任（在專案裡以互動模式開一次 Claude Code，接受信任對話框），`.claude/settings.local.json` 裡的允許規則才會生效。
 - **Antigravity CLI：** 實測過，在專案裡看得到 llm-bridge 的 5 個工具，專案外看不到。**Antigravity IDE** 是否也會讀 `.agents/plugins/` 還沒驗證。
+- **已經設定過的專案：** 升級 llm-bridge 後要重跑一次 `llm-bridge init`，才會更新說明段落（新的等待方式和任務分級）以及 Claude Code 的權限。
 
 ## 接上 client（全域，不建議）
 
@@ -106,11 +134,23 @@ tool_timeout_sec = 120
 
 | 工具 | 用途 |
 |---|---|
-| `delegate_task` | 交辦任務，參數有 `project_root`、`task`，選填 `files`、`verify`、`wait_secs`。45 秒內完成就直接回傳報告，否則回傳 `status: running` 和 task id |
-| `await_task` | 繼續等一個任務，用長輪詢 |
-| `cancel_task` | 中止任務，已經做的修改會保留 |
+| `delegate_task` | 交辦任務，參數有 `project_root`、`task`，選填 `files`、`verify`、`wait_secs`、`reasoning`（`none`/`low`/`medium`/`high`）、`max_tool_calls`、`timeout_secs`（後兩者不能超過全域上限）。45 秒內完成就直接回傳報告，否則回傳 `status: running`、task id 和目前進度 |
+| `await_task` | 繼續等一個任務，用長輪詢（最多 50 秒） |
+| `cancel_task` | 中止任務，最多等 10 秒讓它收尾，已經做的修改會保留。任務已經結束時會回傳它實際的狀態 |
 | `revert_task` | 還原任務改過的檔案。任務結束後又被別人改過的檔案會跳過，加 `force=true` 才覆蓋 |
-| `bridge_status` | 檢查 Strata 連不連得上，並列出執行中的任務 |
+| `bridge_status` | 檢查 Strata 連不連得上，並列出執行中的任務和各自的進度 |
+
+任務還在跑的時候，回傳的文字會附上進度：
+
+```
+task: 01a2...
+status: running
+now: model thinking (2.1k tokens this turn)
+progress: turn 18, tool calls 23/40, verify 1/3, 6m12s of 30m00s
+context: 46.3k tokens
+last tool: edit_file mobile/lib/awl/awl_word_bank_view.dart
+To wait without polling, run `llm-bridge wait 01a2...` as a background command ...
+```
 
 報告範例：
 
@@ -119,9 +159,28 @@ task: 019ad3...
 status: success
 changed: src/lib.rs (+18 -3)
 verify: `cargo test --quiet` passed
-rounds: 9 tool calls, 1 verify attempts, 1m05s, local tokens 52.3k in / 2.4k out
+work: 8 model turns, 9/40 tool calls, 1/3 verify attempts, 1m05s
+local model: reasoning medium, peak context 7.2k tokens, output 2.4k tokens (reasoning 1.1k)
 note: parse_percent now returns Result ...
 ```
+
+- 剩下的 tool calls 或時間不多時，地端模型會收到一次提醒，要它停止探索、盡快收尾。
+- tool calls 用完時，只要有改檔，llm-bridge 仍會跑一次 verify，這時報告會寫 `(run after the tool-call limit)`。因為時間到而停止時則不跑 verify。
+
+## 等待委派結果（不輪詢）
+
+每次 `await_task` 都會讓雲端 agent 把整段對話重讀一遍，長任務反覆輪詢很耗額度。改用 `llm-bridge wait <task_id>`：它會一直等到任務結束，然後印出跟 `await_task` 一樣的報告。等待期間不會輸出任何東西。把它當成背景指令執行，就不必輪詢：
+
+| Client | 做法 | 雲端呼叫次數 |
+|---|---|---|
+| Claude Code | Bash 工具設 `run_in_background: true`，指令結束時會收到通知 | 0 次輪詢 |
+| Antigravity CLI | `run_command` 設 `WaitMsBeforeAsync: 500` 和 `BypassSandbox: true`，然後結束這一輪，指令結束時會被自動叫醒。Antigravity 的 sandbox 看不到資料目錄，所以一定要設 `BypassSandbox` | 0 次輪詢 |
+| Codex CLI | 先 `exec_command`，再用 `write_stdin`（`chars` 留空、`yield_time_ms: 300000`）等待，指令一結束就會返回 | 每 5 分鐘最多 1 次 |
+| 其他 | `await_task` | 每 50 秒 1 次 |
+
+- exit code：0 表示任務已結束（不論成功或失敗，結果寫在報告裡）；2 表示找不到這個 task id；3 表示 `--timeout-secs` 先到了。
+- `llm-bridge init` 寫進 CLAUDE.md / AGENTS.md 的說明已經包含上表，雲端 agent 會自己照做。
+- `wait` 讀的是全域資料目錄。如果你只在 MCP client 的設定裡設了 `LLM_BRIDGE_DATA_DIR`，`wait` 會看不到，要讓它也拿到同一個環境變數。
 
 ## 地端模型能做的事
 
@@ -139,6 +198,8 @@ codegraph 執行檔會自動偵測：先找 PATH，再找 Windows 的 `%LOCALAPP
 ## 多個 client 同時用
 
 每個 client session 會各自啟動一個 llm-bridge 程序。Strata 一次只處理一個請求，其他請求會排隊。多個任務同時跑時，請求會輪流處理，Strata 的 prefix cache 不會因此被洗掉（實測過）。同一個 session 內，同一個專案的任務會依序執行。
+
+執行中的任務每 15 秒會在狀態檔寫一次 heartbeat。因此另一個 client 的 `await_task`、`llm-bridge wait` 都能等它結束。heartbeat 超過 60 秒沒更新時，等待的一方還會再觀察 20 秒，確認 heartbeat 一直沒恢復，才判定跑它的程序已經不在，把任務標成 `interrupted`。這段觀察期是為了避免電腦睡眠喚醒後，把還活著的任務誤判成中斷。要取消任務，只能從啟動它的那個 client 取消。
 
 ## 疑難排解
 
@@ -170,3 +231,16 @@ cargo clippy --all-targets -- -D warnings
 | codegraph | 模型用 `codegraph_callers` 確認沒有其他呼叫端 |
 
 產出：+52 −3 行，除了題目要求的三種錯誤，還多處理了負數和超大數字，並加上 4 個新測試。
+
+### 2026-12-01：背景等待與 thinking 等級
+
+用 3 個 client 各自委派同一個小任務：在 Python 專案加上 `truncate_words(text, n)` 和 unittest。設定為 `reasoning: "low"`、`max_tool_calls: 15`、`wait_secs: 0`，然後照 init 寫入的說明在背景等待。
+
+| Client | 等待方式 | 地端任務 | 備註 |
+|---|---|---|---|
+| Claude Code 2.1.333 | Bash `run_in_background: true` 執行 `llm-bridge wait`，結束時收到通知 | success，6/15 tool calls，16s | 專案要先被信任，`settings.local.json` 的允許規則才生效 |
+| Codex CLI 0.169.0 | `exec_command` 執行 `llm-bridge wait`，接著 1 次 `write_stdin`，任務一結束就返回 | success，5/15 tool calls，12s | sandbox（workspace-write）讀得到資料目錄，沒有核准提示；MCP 工具需要 `default_tools_approval_mode = "approve"` |
+| Antigravity CLI 1.5.20 | `run_command` 加 `BypassSandbox: true` 執行 `llm-bridge wait` | success，13s | 不加 `BypassSandbox` 時，sandbox 看不到資料目錄，會出現 `unknown task id` |
+
+- 3 個任務的 verify 都是第一次就通過。報告顯示 `reasoning low`、單輪 context 約 2k tokens、輸出約 700 tokens，其中 reasoning 不到 100。
+- Strata 排隊實測：排在另一個請求後面的串流請求，約 10 秒就收到 header，之後每 10 秒收到一次 `: keep-alive`，直到輪到它。實測排隊長達 453 秒也不會因為閒置 timeout 而中斷。

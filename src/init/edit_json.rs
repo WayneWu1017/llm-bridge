@@ -4,6 +4,8 @@ use serde_json::{Map, Value, json};
 
 pub const SERVER: &str = "llm-bridge";
 const PERMISSION: &str = "mcp__llm-bridge";
+/// Lets the agent wait for a task in the background without a permission prompt.
+const WAIT_PERMISSION: &str = "Bash(llm-bridge wait:*)";
 
 fn parse_object(existing: Option<&str>) -> Result<Map<String, Value>, String> {
     let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
@@ -93,7 +95,9 @@ pub fn claude_settings_add(existing: Option<&str>) -> Result<String, String> {
     let mut root = parse_object(existing)?;
     push_unique(array_entry(&mut root, "enabledMcpjsonServers")?, SERVER);
     let perms = object_entry(&mut root, "permissions")?;
-    push_unique(array_entry(perms, "allow")?, PERMISSION);
+    let allow = array_entry(perms, "allow")?;
+    push_unique(allow, PERMISSION);
+    push_unique(allow, WAIT_PERMISSION);
     Ok(render(root))
 }
 
@@ -102,6 +106,7 @@ pub fn claude_settings_remove(existing: &str) -> Result<Option<String>, String> 
     remove_from_array(&mut root, "enabledMcpjsonServers", SERVER);
     if let Some(Value::Object(perms)) = root.get_mut("permissions") {
         remove_from_array(perms, "allow", PERMISSION);
+        remove_from_array(perms, "allow", WAIT_PERMISSION);
         if perms.is_empty() {
             root.shift_remove("permissions");
         }
@@ -206,7 +211,7 @@ mod tests {
         assert_eq!(v["enabledMcpjsonServers"], json!(["llm-bridge"]));
         assert_eq!(
             v["permissions"]["allow"],
-            json!(["Bash(ls)", "mcp__llm-bridge"])
+            json!(["Bash(ls)", "mcp__llm-bridge", "Bash(llm-bridge wait:*)"])
         );
         assert_eq!(v["model"], "x");
         assert_eq!(claude_settings_add(Some(&added)).unwrap(), added);
@@ -227,5 +232,21 @@ mod tests {
         assert_eq!(p["version"], env!("CARGO_PKG_VERSION"));
         let m = parse(&antigravity_mcp_config());
         assert_eq!(m["mcpServers"]["llm-bridge"]["command"], "llm-bridge");
+    }
+
+    #[test]
+    fn claude_settings_adds_wait_permission_once() {
+        let added = claude_settings_add(None).unwrap();
+        let again = claude_settings_add(Some(&added)).unwrap();
+        let allow = parse(&again)["permissions"]["allow"].clone();
+        assert_eq!(allow, json!(["mcp__llm-bridge", "Bash(llm-bridge wait:*)"]));
+    }
+
+    #[test]
+    fn claude_settings_remove_drops_wait_permission() {
+        let orig = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
+        let added = claude_settings_add(Some(orig)).unwrap();
+        let removed = claude_settings_remove(&added).unwrap().unwrap();
+        assert_eq!(parse(&removed)["permissions"]["allow"], json!(["Bash(ls)"]));
     }
 }

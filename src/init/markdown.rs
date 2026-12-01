@@ -16,7 +16,12 @@ pub fn guidance() -> String {
         "- **Delegate proactively** with `delegate_task` whenever a piece of work is clear and local: adding a function, writing or extending tests, changes that follow an existing pattern, small refactors, fixing a bug with a concrete error message. Do not wait to be asked.",
         "- Write `task` with a clear definition of done, and list the files or symbols you already know in `files`.",
         "- Keep for yourself: clarifying requirements, architecture and design decisions, large cross-cutting changes, judgment calls, and the final review.",
-        "- If the result says `status: running`, call `await_task` with the task id.",
+        "- Size each task: pass `reasoning: \"low\"` and a smaller `max_tool_calls` (e.g. 15) for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`.",
+        "- If the result says `status: running`, wait without polling: run `llm-bridge wait <task_id>` as a background command. It prints the final report when the task ends.",
+        "  - Claude Code: Bash tool with `run_in_background: true`; you are notified when it exits.",
+        "  - Antigravity: `run_command` with `WaitMsBeforeAsync: 500` and `BypassSandbox: true` (the task state lives outside the workspace), then end your turn; you are woken when it exits.",
+        "  - Codex: `exec_command`, then `write_stdin` with empty `chars` and `yield_time_ms: 300000`; repeat until it exits.",
+        "  - Anything else: call `await_task` with the task id.",
         "- The report is compact on purpose. Spot-check the listed files with `git diff` instead of re-reading everything.",
         "- If the change is wrong, call `revert_task` or fix it yourself. On `verify_failed` or `gave_up`, read the error summary, then fix it or delegate again with a sharper task.",
     ]
@@ -197,6 +202,22 @@ mod tests {
     fn guidance_mentions_tools() {
         let g = guidance();
         for word in ["delegate_task", "await_task", "revert_task", "git diff"] {
+            assert!(g.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn guidance_mentions_wait_per_client() {
+        let g = guidance();
+        for word in [
+            "llm-bridge wait <task_id>",
+            "run_in_background",
+            "WaitMsBeforeAsync",
+            "BypassSandbox: true",
+            "yield_time_ms: 300000",
+            "reasoning: \"low\"",
+            "max_tool_calls",
+        ] {
             assert!(g.contains(word), "{word}");
         }
     }

@@ -9,19 +9,49 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::CodegraphPool;
-use crate::config::{Config, ProjectConfig};
+use crate::config::{Config, Limits, ProjectConfig};
 use crate::harness::{TaskInput, run_task};
 use crate::llm::ChatBackend;
+use crate::progress::{Phase, Progress, ProgressSink};
 use crate::sandbox::Sandbox;
-use crate::store::{RevertReport, TaskId, TaskState, TaskStatus, TaskStore, new_task_id, now_secs};
-use crate::verify::resolve_verify;
+use crate::store::{
+    HEARTBEAT_SECS, RevertReport, STALE_CONFIRM_SECS, StaleWatch, TaskId, TaskState, TaskStatus,
+    TaskStore, is_stale, new_task_id, now_secs,
+};
+use crate::verify::{resolve_env, resolve_verify};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DelegateRequest {
     pub project_root: PathBuf,
     pub task: String,
     pub files: Vec<String>,
     pub verify: Option<String>,
+    /// `none` / `low` / `medium` / `high`; None = the config default.
+    pub reasoning: Option<String>,
+    pub max_tool_calls: Option<u32>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// The task's tool-call and time limits: requested values clamped to the global ones.
+pub fn effective_limits(
+    req_calls: Option<u32>,
+    req_secs: Option<u64>,
+    limits: &Limits,
+) -> (u32, u64) {
+    let calls = req_calls.map_or(limits.max_tool_calls, |c| {
+        c.clamp(1, limits.max_tool_calls.max(1))
+    });
+    let floor = 60.min(limits.task_timeout_secs);
+    let secs = req_secs.map_or(limits.task_timeout_secs, |s| {
+        s.clamp(floor, limits.task_timeout_secs)
+    });
+    (calls, secs)
+}
+
+/// The task's level, else the config's; an empty config value means "send nothing".
+pub fn effective_reasoning(req: Option<&str>, config: &str) -> Option<String> {
+    req.map(String::from)
+        .or_else(|| (!config.is_empty()).then(|| config.to_string()))
 }
 
 #[derive(Clone)]
@@ -37,11 +67,38 @@ struct Inner {
     log_dir: PathBuf,
     tasks: Mutex<HashMap<TaskId, Handle>>,
     project_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    heartbeat: Duration,
+    /// How long a waiter watches a stale heartbeat before declaring the task dead.
+    stale_confirm: Duration,
 }
 
 struct Handle {
     state: watch::Receiver<TaskState>,
+    progress: watch::Receiver<Progress>,
     cancel: CancellationToken,
+}
+
+/// The last state meant for disk. Every write goes through its lock, so a heartbeat
+/// can never land after (and overwrite) the final state.
+type Slot = Arc<Mutex<Persisted>>;
+
+struct Persisted {
+    state: TaskState,
+    /// False when the last save failed; the heartbeat keeps retrying until it succeeds.
+    saved: bool,
+}
+
+/// What `cancel` found or did.
+#[derive(Debug)]
+pub enum CancelOutcome {
+    /// The task had already ended; nothing was cancelled.
+    AlreadyFinished(TaskState),
+    /// Cancelled; this is its final state.
+    Stopped(TaskState),
+    /// Cancel requested, but it had not stopped within the grace period.
+    Stopping,
+    /// The task belongs to another llm-bridge process, which is still alive.
+    OtherSession,
 }
 
 impl TaskManager {
@@ -61,8 +118,26 @@ impl TaskManager {
                 log_dir,
                 tasks: Mutex::new(HashMap::new()),
                 project_locks: Mutex::new(HashMap::new()),
+                heartbeat: Duration::from_secs(HEARTBEAT_SECS),
+                stale_confirm: Duration::from_secs(STALE_CONFIRM_SECS),
             }),
         }
+    }
+
+    /// Change how long a stale heartbeat is watched before a task counts as dead (tests).
+    pub fn with_stale_confirm(mut self, confirm: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_stale_confirm before the manager is shared")
+            .stale_confirm = confirm;
+        self
+    }
+
+    /// Change the heartbeat interval (tests). Call before delegating anything.
+    pub fn with_heartbeat(mut self, every: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("with_heartbeat before the manager is shared")
+            .heartbeat = every;
+        self
     }
 
     /// Validate, queue and start a task. Returns its id immediately.
@@ -81,14 +156,31 @@ impl TaskManager {
             report: None,
             pid: std::process::id(),
             created_at: now_secs(),
+            heartbeat_at: now_secs(),
+            progress: None,
         };
         self.inner.store.save(&state).map_err(|e| e.to_string())?;
+        let slot: Slot = Arc::new(Mutex::new(Persisted {
+            state: state.clone(),
+            saved: true,
+        }));
         let (tx, rx) = watch::channel(state.clone());
         let cancel = CancellationToken::new();
+        let limits = &self.inner.config.limits;
+        let (max_tool_calls, timeout_secs) =
+            effective_limits(req.max_tool_calls, req.timeout_secs, limits);
+        let (sink, progress_rx) = ProgressSink::new(Progress {
+            phase: Phase::Queued,
+            max_tool_calls,
+            max_verify_attempts: limits.max_verify_attempts,
+            timeout_secs,
+            ..Progress::default()
+        });
         self.inner.tasks.lock().unwrap().insert(
             id.clone(),
             Handle {
                 state: rx,
+                progress: progress_rx,
                 cancel: cancel.clone(),
             },
         );
@@ -99,8 +191,16 @@ impl TaskManager {
             task: req.task,
             files: req.files,
             verify,
+            verify_env: resolve_env(&project),
+            reasoning_effort: effective_reasoning(
+                req.reasoning.as_deref(),
+                &self.inner.config.llm.reasoning_effort,
+            ),
+            max_tool_calls,
+            timeout_secs,
         };
         let inner = self.inner.clone();
+        tokio::spawn(heartbeat(inner.clone(), slot.clone(), sink.clone()));
         let lock = self.project_lock(&root);
         tokio::spawn(async move {
             let mut state = state;
@@ -112,12 +212,16 @@ impl TaskManager {
                         "task: {}\nstatus: cancelled\nnote: cancelled before it started",
                         state.id
                     ));
-                    inner.publish(&tx, &state);
+                    inner.publish(&slot, &tx, &state);
                     return;
                 }
             };
             state.status = TaskStatus::Running;
-            inner.publish(&tx, &state);
+            sink.update(|p| {
+                p.phase = Phase::Starting;
+                p.started_at = now_secs();
+            });
+            inner.publish(&slot, &tx, &state);
 
             // Run in its own task so a panic surfaces as a JoinError instead of a
             // task stuck in "running" forever.
@@ -133,6 +237,7 @@ impl TaskManager {
                     &worker.store,
                     &log_path,
                     cancel,
+                    sink,
                 )
                 .await
             });
@@ -151,7 +256,7 @@ Changes made so far are kept; use revert_task to undo them.",
                     ));
                 }
             }
-            inner.publish(&tx, &state);
+            inner.publish(&slot, &tx, &state);
         });
         Ok(id)
     }
@@ -166,23 +271,45 @@ Changes made so far are kept; use revert_task to undo them.",
             .get(id)
             .map(|h| h.state.clone());
         let Some(mut rx) = rx else {
-            return self.load_foreign(id);
+            return self.wait_foreign(id, wait_secs).await;
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(wait_secs),
             rx.wait_for(|s| s.status.is_finished()),
         )
         .await;
-        Ok(rx.borrow().clone())
+        let state = rx.borrow().clone();
+        Ok(self.with_progress(state))
     }
 
-    pub fn cancel(&self, id: &str) -> Result<(), String> {
-        let tasks = self.inner.tasks.lock().unwrap();
-        let handle = tasks
+    /// Cancel a task and give it up to 10s to stop. Only tasks of this process can be
+    /// cancelled; a task of another live process is reported as such.
+    pub async fn cancel(&self, id: &str) -> Result<CancelOutcome, String> {
+        let local = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
             .get(id)
-            .ok_or_else(|| format!("no running task '{id}' in this session"))?;
-        handle.cancel.cancel();
-        Ok(())
+            .map(|h| (h.state.borrow().clone(), h.cancel.clone()));
+        let Some((state, token)) = local else {
+            let state = self.load_foreign(id)?;
+            return Ok(if state.status.is_finished() {
+                CancelOutcome::AlreadyFinished(state)
+            } else {
+                CancelOutcome::OtherSession
+            });
+        };
+        if state.status.is_finished() {
+            return Ok(CancelOutcome::AlreadyFinished(state));
+        }
+        token.cancel();
+        let state = self.wait(id, 10).await?;
+        Ok(if state.status.is_finished() {
+            CancelOutcome::Stopped(state)
+        } else {
+            CancelOutcome::Stopping
+        })
     }
 
     pub fn revert(&self, id: &str, force: bool) -> Result<RevertReport, String> {
@@ -199,6 +326,16 @@ Changes made so far are kept; use revert_task to undo them.",
             .map_err(|e| e.to_string())
     }
 
+    /// Live progress of a task started by this process.
+    pub fn progress(&self, id: &str) -> Option<Progress> {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|h| h.progress.borrow().clone())
+    }
+
     /// Unfinished tasks started by this process.
     pub fn active(&self) -> Vec<TaskState> {
         self.inner
@@ -206,9 +343,52 @@ Changes made so far are kept; use revert_task to undo them.",
             .lock()
             .unwrap()
             .values()
-            .map(|h| h.state.borrow().clone())
-            .filter(|s| !s.status.is_finished())
+            .filter(|h| !h.state.borrow().status.is_finished())
+            .map(|h| {
+                let mut s = h.state.borrow().clone();
+                s.progress = Some(h.progress.borrow().clone());
+                s
+            })
             .collect()
+    }
+
+    /// An unfinished state with its live progress attached.
+    fn with_progress(&self, mut state: TaskState) -> TaskState {
+        if !state.status.is_finished() {
+            state.progress = self.progress(&state.id).or(state.progress);
+        }
+        state
+    }
+
+    /// Wait for a task another process runs, by polling its state file. A stale
+    /// heartbeat must stay unchanged for `stale_confirm` before the task counts as dead.
+    async fn wait_foreign(&self, id: &str, wait_secs: u64) -> Result<TaskState, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        let mut last = self
+            .inner
+            .store
+            .load(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown task id '{id}'"))?;
+        let mut watch = StaleWatch::new(self.inner.stale_confirm);
+        loop {
+            if !last.status.is_finished() && watch.dead(&last, now_secs()) {
+                last = self
+                    .inner
+                    .store
+                    .interrupt_if_unchanged(&last)
+                    .map_err(|e| e.to_string())?;
+            }
+            if last.status.is_finished() || tokio::time::Instant::now() >= deadline {
+                return Ok(last);
+            }
+            tokio::time::sleep(Duration::from_secs(1).min(deadline - tokio::time::Instant::now()))
+                .await;
+            // A read can race with the owner's write; keep the last good state.
+            if let Ok(Some(s)) = self.inner.store.load(id) {
+                last = s;
+            }
+        }
     }
 
     fn current_state(&self, id: &str) -> Result<TaskState, String> {
@@ -218,22 +398,21 @@ Changes made so far are kept; use revert_task to undo them.",
         self.load_foreign(id)
     }
 
-    /// A task this process did not start: read it from disk. One left queued/running
-    /// by a process that is gone is marked interrupted.
+    /// A task this process did not start: read it from disk. One whose owner stopped
+    /// sending heartbeats is marked interrupted; one whose owner is alive is left alone.
     fn load_foreign(&self, id: &str) -> Result<TaskState, String> {
-        let mut state = self
+        let state = self
             .inner
             .store
             .load(id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("unknown task id '{id}'"))?;
-        if !state.status.is_finished() {
-            state.status = TaskStatus::Interrupted;
-            state.report = Some(format!(
-                "task: {id}\nstatus: interrupted\nnote: the llm-bridge session running this task ended before it finished. \
-Changes made so far are kept; use revert_task to undo them."
-            ));
-            self.inner.store.save(&state).map_err(|e| e.to_string())?;
+        if is_stale(&state, now_secs()) {
+            return self
+                .inner
+                .store
+                .interrupt_if_unchanged(&state)
+                .map_err(|e| e.to_string());
         }
         Ok(state)
     }
@@ -250,17 +429,51 @@ Changes made so far are kept; use revert_task to undo them."
 }
 
 impl Inner {
-    fn publish(&self, tx: &watch::Sender<TaskState>, state: &TaskState) {
-        if let Err(e) = self.store.save(state) {
-            tracing::warn!("cannot persist task {}: {e}", state.id);
-        }
+    /// Record a status change: on disk (with a fresh heartbeat) and for waiters.
+    fn publish(&self, slot: &Slot, tx: &watch::Sender<TaskState>, state: &TaskState) {
+        let mut stored = slot.lock().unwrap();
+        stored.state = TaskState {
+            heartbeat_at: now_secs(),
+            ..state.clone()
+        };
+        stored.saved = match self.store.save(&stored.state) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("cannot persist task {} (will retry): {e}", state.id);
+                false
+            }
+        };
         let _ = tx.send(state.clone());
+    }
+}
+
+/// Rewrite an unfinished task's state every `inner.heartbeat`, with its progress, so
+/// other processes can tell it is alive. Once the task has ended it only retries a
+/// final state whose save failed, then stops.
+async fn heartbeat(inner: Arc<Inner>, slot: Slot, sink: ProgressSink) {
+    loop {
+        tokio::time::sleep(inner.heartbeat).await;
+        let mut stored = slot.lock().unwrap();
+        let finished = stored.state.status.is_finished();
+        if finished && stored.saved {
+            return;
+        }
+        if !finished {
+            stored.state.heartbeat_at = now_secs();
+            stored.state.progress = Some(sink.get());
+        }
+        match inner.store.save(&stored.state) {
+            Ok(()) => stored.saved = true,
+            Err(e) => tracing::warn!("cannot write state of task {}: {e}", stored.state.id),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Limits;
+    use crate::progress::Phase;
     use crate::store::TaskStatus;
     use crate::testing::{ScriptedBackend, git_project, tool_turn};
     use serde_json::json;
@@ -296,6 +509,7 @@ mod tests {
             task: "change hello".into(),
             files: vec![],
             verify: None,
+            ..Default::default()
         }
     }
 
@@ -391,9 +605,10 @@ mod tests {
         let p = git_project();
         let id = e.mgr.delegate(req(p.path())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        e.mgr.cancel(&id).unwrap();
-        let s = e.mgr.wait(&id, 5).await.unwrap();
-        assert_eq!(s.status, TaskStatus::Cancelled);
+        match e.mgr.cancel(&id).await.unwrap() {
+            CancelOutcome::Stopped(s) => assert_eq!(s.status, TaskStatus::Cancelled),
+            other => panic!("{other:?}"),
+        }
         assert!(e.mgr.active().is_empty());
     }
 
@@ -401,17 +616,11 @@ mod tests {
     async fn foreign_running_state_is_interrupted() {
         let e = env(Arc::new(ScriptedBackend::new(vec![])));
         let p = git_project();
-        e.store
-            .save(&TaskState {
-                id: "deadbeef".into(),
-                project_root: p.path().into(),
-                task: "x".into(),
-                status: TaskStatus::Running,
-                report: None,
-                pid: std::process::id() + 1,
-                created_at: 0,
-            })
-            .unwrap();
+        foreign(&e.store, "deadbeef", p.path(), now_secs() - 120);
+        let e = Env {
+            mgr: e.mgr.with_stale_confirm(Duration::ZERO),
+            ..e
+        };
         let s = e.mgr.wait("deadbeef", 1).await.unwrap();
         assert_eq!(s.status, TaskStatus::Interrupted);
         assert!(s.report.unwrap().contains("revert_task"));
@@ -453,7 +662,7 @@ mod tests {
         let p = git_project();
         let id = e.mgr.delegate(req(p.path())).await.unwrap();
         assert!(e.mgr.revert(&id, false).is_err());
-        e.mgr.cancel(&id).unwrap();
+        e.mgr.cancel(&id).await.unwrap();
     }
 
     #[tokio::test]
@@ -484,5 +693,255 @@ mod tests {
         assert!(s.report.unwrap().contains("internal error"));
         assert_eq!(store.load(&id).unwrap().unwrap().status, TaskStatus::Error);
         assert!(mgr.active().is_empty());
+    }
+
+    #[test]
+    fn effective_limits_clamps() {
+        let l = Limits {
+            max_tool_calls: 40,
+            task_timeout_secs: 1800,
+            ..Limits::default()
+        };
+        assert_eq!(effective_limits(None, None, &l), (40, 1800));
+        assert_eq!(effective_limits(Some(0), Some(5), &l), (1, 60));
+        assert_eq!(effective_limits(Some(99), Some(99999), &l), (40, 1800));
+        assert_eq!(effective_limits(Some(15), Some(600), &l), (15, 600));
+        let tiny = Limits {
+            task_timeout_secs: 30,
+            ..l.clone()
+        };
+        assert_eq!(effective_limits(None, Some(120), &tiny), (40, 30));
+    }
+
+    #[test]
+    fn effective_reasoning_rules() {
+        assert_eq!(
+            effective_reasoning(Some("low"), "medium").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            effective_reasoning(None, "medium").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(effective_reasoning(None, ""), None);
+    }
+
+    #[tokio::test]
+    async fn queued_task_shows_queued_phase() {
+        let b = Arc::new(
+            ScriptedBackend::new(vec![
+                tool_turn("finish", json!({"summary": "a"})),
+                tool_turn("finish", json!({"summary": "b"})),
+            ])
+            .with_delay(Duration::from_millis(400)),
+        );
+        let e = env(b);
+        let p = git_project();
+        let a = e.mgr.delegate(req(p.path())).await.unwrap();
+        let c = e.mgr.delegate(req(p.path())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(e.mgr.progress(&c).unwrap().phase, Phase::Queued);
+        assert!(e.mgr.progress(&a).unwrap().started_at > 0);
+        e.mgr.wait(&a, 10).await.unwrap();
+        e.mgr.wait(&c, 10).await.unwrap();
+    }
+
+    /// A running task as another llm-bridge process would have saved it.
+    fn foreign(store: &TaskStore, id: &str, root: &std::path::Path, heartbeat_at: u64) {
+        store
+            .save(&TaskState {
+                id: id.into(),
+                project_root: root.into(),
+                task: "x".into(),
+                status: TaskStatus::Running,
+                report: None,
+                pid: std::process::id() + 1,
+                created_at: 0,
+                heartbeat_at,
+                progress: None,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_foreign_task_is_not_interrupted() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![])));
+        let p = git_project();
+        foreign(&e.store, "f1", p.path(), now_secs());
+        let s = e.mgr.wait("f1", 0).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Running);
+        assert_eq!(
+            e.store.load("f1").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn await_foreign_task_until_it_finishes() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![])));
+        let p = git_project();
+        foreign(&e.store, "f2", p.path(), now_secs());
+        let store = e.store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut s = store.load("f2").unwrap().unwrap();
+            s.status = TaskStatus::Success;
+            s.report = Some("done".into());
+            store.save(&s).unwrap();
+        });
+        let start = std::time::Instant::now();
+        let s = e.mgr.wait("f2", 10).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Success);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_never_overwrites_finished_state() {
+        let b = Arc::new(
+            ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "a"}))])
+                .with_delay(Duration::from_millis(300)),
+        );
+        let mut e = env(b);
+        e.mgr = e.mgr.with_heartbeat(Duration::from_millis(50));
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        e.mgr.wait(&id, 10).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let s = e.store.load(&id).unwrap().unwrap();
+        assert_eq!(s.status, TaskStatus::Success);
+        assert!(s.heartbeat_at > 0);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_persists_progress() {
+        let b = Arc::new(
+            ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "a"}))])
+                .with_delay(Duration::from_millis(500)),
+        );
+        let mut e = env(b);
+        e.mgr = e.mgr.with_heartbeat(Duration::from_millis(50));
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let s = e.store.load(&id).unwrap().unwrap();
+        assert_eq!(s.status, TaskStatus::Running);
+        assert!(now_secs() - s.heartbeat_at <= 2);
+        let phase = s.progress.expect("progress on disk").phase;
+        assert!(
+            matches!(phase, Phase::ModelThinking | Phase::ModelWriting),
+            "{phase:?}"
+        );
+        e.mgr.wait(&id, 10).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_fills_progress_while_running() {
+        let b = Arc::new(
+            ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "a"}))])
+                .with_delay(Duration::from_millis(500)),
+        );
+        let e = env(b);
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        let s = e.mgr.wait(&id, 0).await.unwrap();
+        assert!(s.progress.is_some());
+        assert!(e.mgr.active()[0].progress.is_some());
+        e.mgr.wait(&id, 10).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_finished_reports_status() {
+        let b = Arc::new(ScriptedBackend::new(vec![tool_turn(
+            "finish",
+            json!({"summary": "a"}),
+        )]));
+        let e = env(b);
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        e.mgr.wait(&id, 10).await.unwrap();
+        match e.mgr.cancel(&id).await.unwrap() {
+            CancelOutcome::AlreadyFinished(s) => assert_eq!(s.status, TaskStatus::Success),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_fresh_foreign_is_other_session() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![])));
+        let p = git_project();
+        foreign(&e.store, "f3", p.path(), now_secs());
+        assert!(matches!(
+            e.mgr.cancel("f3").await.unwrap(),
+            CancelOutcome::OtherSession
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_stale_foreign_marks_interrupted() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![])));
+        let p = git_project();
+        foreign(&e.store, "f4", p.path(), now_secs() - 120);
+        match e.mgr.cancel("f4").await.unwrap() {
+            CancelOutcome::AlreadyFinished(s) => assert_eq!(s.status, TaskStatus::Interrupted),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_unknown_is_error() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![])));
+        assert!(e.mgr.cancel("nope").await.is_err());
+    }
+
+    /// Review fix #3: a final state whose save failed is written by the next heartbeat.
+    #[tokio::test]
+    async fn heartbeat_retries_unsaved_final_state() {
+        let mut e = env(Arc::new(ScriptedBackend::new(vec![])));
+        e.mgr = e.mgr.with_heartbeat(Duration::from_millis(50));
+        let mgr = e.mgr.clone();
+        let p = git_project();
+        let state = TaskState {
+            id: "u1".into(),
+            project_root: p.path().into(),
+            task: "x".into(),
+            status: TaskStatus::Success,
+            report: Some("done".into()),
+            pid: std::process::id(),
+            created_at: 0,
+            heartbeat_at: now_secs(),
+            progress: None,
+        };
+        let slot: Slot = Arc::new(Mutex::new(Persisted {
+            state,
+            saved: false,
+        }));
+        let (sink, _rx) = ProgressSink::new(Progress::default());
+        tokio::spawn(heartbeat(mgr.inner.clone(), slot.clone(), sink));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let disk = e.store.load("u1").unwrap().expect("final state written");
+        assert_eq!(disk.status, TaskStatus::Success);
+        assert!(slot.lock().unwrap().saved);
+    }
+
+    /// Review fix #2: a heartbeat that resumes (e.g. after sleep) keeps the task alive.
+    #[tokio::test]
+    async fn await_foreign_survives_resumed_heartbeat() {
+        let mut e = env(Arc::new(ScriptedBackend::new(vec![])));
+        e.mgr = e.mgr.with_stale_confirm(Duration::from_secs(1));
+        let p = git_project();
+        foreign(&e.store, "f5", p.path(), now_secs() - 120);
+        let store = e.store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut s = store.load("f5").unwrap().unwrap();
+            s.heartbeat_at = now_secs();
+            store.save(&s).unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            s.status = TaskStatus::Success;
+            s.report = Some("done".into());
+            store.save(&s).unwrap();
+        });
+        let s = e.mgr.wait("f5", 10).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Success);
     }
 }

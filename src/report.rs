@@ -19,13 +19,33 @@ pub struct FileChange {
     pub diff: String,
 }
 
+/// Why the verify line reads the way it does when the task stopped at a limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VerifyContext {
+    #[default]
+    Normal,
+    /// Verify ran once after the tool-call limit stopped the model.
+    AfterToolLimit,
+    /// The task time limit stopped it; verify was skipped.
+    TimeLimit,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunStats {
+    pub model_turns: u32,
     pub tool_calls: u32,
+    pub max_tool_calls: u32,
     pub verify_attempts: u32,
+    pub max_verify_attempts: u32,
     pub elapsed: Duration,
-    pub prompt_tokens: u64,
+    /// Largest `prompt_tokens` of any turn.
+    pub peak_context: u64,
     pub completion_tokens: u64,
+    /// Sum over turns, when the server reported it for any turn.
+    pub reasoning_tokens: Option<u64>,
+    /// The level sent to the model; None = nothing sent (server default).
+    pub reasoning_effort: Option<String>,
+    pub verify_context: VerifyContext,
 }
 
 /// Compare each touched file's original content with what is on disk now.
@@ -91,10 +111,20 @@ pub fn render(
             .collect();
         lines.push(format!("changed: {}", list.join(", ")));
     }
+    let after_limit = match stats.verify_context {
+        VerifyContext::AfterToolLimit => " (run after the tool-call limit)",
+        VerifyContext::TimeLimit => {
+            " (earlier attempt; the final code was not verified: task time limit reached)"
+        }
+        VerifyContext::Normal => "",
+    };
     lines.push(match (verify_cmd, verify) {
         (None, _) => "verify: none configured (unverified)".into(),
+        (Some(cmd), None) if stats.verify_context == VerifyContext::TimeLimit => {
+            format!("verify: `{cmd}` not run (task time limit reached)")
+        }
         (Some(cmd), None) => format!("verify: `{cmd}` not run"),
-        (Some(cmd), Some(v)) if v.passed => format!("verify: `{cmd}` passed"),
+        (Some(cmd), Some(v)) if v.passed => format!("verify: `{cmd}` passed{after_limit}"),
         (Some(cmd), Some(v)) => {
             let why = if v.timed_out {
                 "timed out".to_string()
@@ -104,16 +134,27 @@ pub fn render(
                     None => "no exit code".to_string(),
                 }
             };
-            format!("verify: `{cmd}` FAILED ({why})\n{}", v.tail)
+            format!("verify: `{cmd}` FAILED ({why}){after_limit}\n{}", v.tail)
         }
     });
     lines.push(format!(
-        "rounds: {} tool calls, {} verify attempts, {}, local tokens {} in / {} out",
+        "work: {} model turns, {}/{} tool calls, {}/{} verify attempts, {}",
+        stats.model_turns,
         stats.tool_calls,
+        stats.max_tool_calls,
         stats.verify_attempts,
+        stats.max_verify_attempts,
         format_duration(stats.elapsed),
-        format_tokens(stats.prompt_tokens),
-        format_tokens(stats.completion_tokens)
+    ));
+    let reasoning = stats
+        .reasoning_tokens
+        .map(|n| format!(" (reasoning {})", format_tokens(n)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "local model: reasoning {}, peak context {} tokens, output {} tokens{reasoning}",
+        stats.reasoning_effort.as_deref().unwrap_or("default"),
+        format_tokens(stats.peak_context),
+        format_tokens(stats.completion_tokens),
     ));
     if !note.trim().is_empty() {
         lines.push(format!("note: {}", note.trim()));
@@ -128,7 +169,7 @@ pub fn render(
     lines.join("\n")
 }
 
-fn format_duration(d: Duration) -> String {
+pub fn format_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 60 {
         format!("{}m{:02}s", s / 60, s % 60)
@@ -137,7 +178,7 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-fn format_tokens(n: u64) -> String {
+pub fn format_tokens(n: u64) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
     } else {
@@ -161,11 +202,26 @@ mod tests {
 
     fn stats() -> RunStats {
         RunStats {
+            model_turns: 12,
             tool_calls: 14,
+            max_tool_calls: 40,
             verify_attempts: 2,
+            max_verify_attempts: 3,
             elapsed: Duration::from_secs(192),
-            prompt_tokens: 41_200,
+            peak_context: 41_200,
             completion_tokens: 3_100,
+            reasoning_tokens: Some(2_000),
+            reasoning_effort: Some("low".into()),
+            ..RunStats::default()
+        }
+    }
+
+    fn passed() -> VerifyResult {
+        VerifyResult {
+            passed: true,
+            exit_code: Some(0),
+            tail: String::new(),
+            timed_out: false,
         }
     }
 
@@ -202,12 +258,7 @@ mod tests {
 
     #[test]
     fn render_success_layout() {
-        let v = VerifyResult {
-            passed: true,
-            exit_code: Some(0),
-            tail: String::new(),
-            timed_out: false,
-        };
+        let v = passed();
         let out = render(
             "t1",
             TaskStatus::Success,
@@ -224,9 +275,91 @@ mod tests {
         assert_eq!(lines[3], "verify: `cargo check` passed");
         assert_eq!(
             lines[4],
-            "rounds: 14 tool calls, 2 verify attempts, 3m12s, local tokens 41.2k in / 3.1k out"
+            "work: 12 model turns, 14/40 tool calls, 2/3 verify attempts, 3m12s"
         );
-        assert_eq!(lines[5], "note: Added retry.");
+        assert_eq!(
+            lines[5],
+            "local model: reasoning low, peak context 41.2k tokens, output 3.1k tokens (reasoning 2.0k)"
+        );
+        assert_eq!(lines[6], "note: Added retry.");
+    }
+
+    #[test]
+    fn render_new_work_lines() {
+        let s = RunStats {
+            model_turns: 30,
+            tool_calls: 40,
+            max_tool_calls: 40,
+            verify_attempts: 1,
+            max_verify_attempts: 3,
+            elapsed: Duration::from_secs(192),
+            peak_context: 46_300,
+            completion_tokens: 40_600,
+            reasoning_tokens: Some(31_200),
+            reasoning_effort: Some("medium".into()),
+            ..RunStats::default()
+        };
+        let out = render("t1", TaskStatus::GaveUp, &[], None, None, &s, "");
+        assert!(
+            out.contains("work: 30 model turns, 40/40 tool calls, 1/3 verify attempts, 3m12s"),
+            "{out}"
+        );
+        assert!(out.contains(
+            "local model: reasoning medium, peak context 46.3k tokens, output 40.6k tokens (reasoning 31.2k)"
+        ));
+        assert!(!out.contains("rounds:"));
+    }
+
+    #[test]
+    fn render_omits_reasoning_when_unknown() {
+        let s = RunStats {
+            completion_tokens: 40_600,
+            reasoning_tokens: None,
+            reasoning_effort: None,
+            ..stats()
+        };
+        let out = render("t1", TaskStatus::Success, &[], None, None, &s, "");
+        let line = out.lines().find(|l| l.starts_with("local model:")).unwrap();
+        assert!(line.contains("reasoning default"), "{line}");
+        assert!(line.ends_with("output 40.6k tokens"), "{line}");
+    }
+
+    #[test]
+    fn render_after_tool_limit_and_time_limit() {
+        let after = RunStats {
+            verify_context: VerifyContext::AfterToolLimit,
+            ..stats()
+        };
+        let out = render(
+            "t1",
+            TaskStatus::GaveUp,
+            &[change("a", 1)],
+            Some(&passed()),
+            Some("make test"),
+            &after,
+            "",
+        );
+        assert!(
+            out.contains("verify: `make test` passed (run after the tool-call limit)"),
+            "{out}"
+        );
+        let timed = RunStats {
+            verify_context: VerifyContext::TimeLimit,
+            ..stats()
+        };
+        let out = render(
+            "t1",
+            TaskStatus::GaveUp,
+            &[change("a", 1)],
+            None,
+            Some("make test"),
+            &timed,
+            "",
+        );
+        assert!(
+            out.contains("verify: `make test` not run (task time limit reached)"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -284,6 +417,34 @@ mod tests {
         assert!(out.contains("status: verify_failed"));
         assert!(
             out.contains("verify: `cargo check` FAILED (exit 101)\nerror[E0308]: mismatched types")
+        );
+    }
+
+    /// Review fix #5: after a time-limit stop, an earlier verify result is labelled as such.
+    #[test]
+    fn time_limit_marks_earlier_verify_result() {
+        let failed = VerifyResult {
+            passed: false,
+            exit_code: Some(1),
+            tail: "boom".into(),
+            timed_out: false,
+        };
+        let s = RunStats {
+            verify_context: VerifyContext::TimeLimit,
+            ..stats()
+        };
+        let out = render(
+            "t1",
+            TaskStatus::GaveUp,
+            &[change("a", 1)],
+            Some(&failed),
+            Some("make test"),
+            &s,
+            "",
+        );
+        assert!(
+            out.contains("FAILED (exit 1) (earlier attempt; the final code was not verified: task time limit reached)"),
+            "{out}"
         );
     }
 }

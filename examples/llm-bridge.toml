@@ -3,3 +3,9 @@
 # Runs after the local model calls finish; failures are sent back to it to fix.
 # Windows runs this with `cmd /C`, Linux with `sh -c`, in the project root.
 verify = "cargo check && cargo test --quiet"
+
+# Extra environment for the verify command only. `${NAME}` is replaced with the
+# value llm-bridge itself sees (empty if unset). Useful when the MCP client was
+# started before a tool was installed, so its PATH is stale.
+# [env]
+# PATH = 'C:\Users\me\flutter\bin;${PATH}'   # single quotes: backslashes stay literal

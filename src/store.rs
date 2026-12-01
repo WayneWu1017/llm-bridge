@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::progress::Progress;
+
 pub type TaskId = String;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,58 @@ pub struct TaskState {
     pub report: Option<String>,
     pub pid: u32,
     pub created_at: u64,
+    /// Unix seconds of the owning process's last write while the task was unfinished.
+    /// Missing in files written before heartbeats existed (reads as 0 = stale).
+    #[serde(default)]
+    pub heartbeat_at: u64,
+    /// Last known progress, written with each heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+}
+
+/// The owning process rewrites an unfinished task's state this often.
+pub const HEARTBEAT_SECS: u64 = 15;
+/// An unfinished task whose heartbeat is older than this has lost its process.
+pub const STALE_SECS: u64 = 60;
+
+/// A waiter declares a stale task dead only after its heartbeat stayed unchanged this
+/// long in its own observation; longer than [`HEARTBEAT_SECS`], so an owner that was
+/// merely suspended (sleep/resume, a clock jump) gets to write again first.
+pub const STALE_CONFIRM_SECS: u64 = 20;
+
+/// True for an unfinished task whose owner stopped writing heartbeats.
+pub fn is_stale(s: &TaskState, now: u64) -> bool {
+    !s.status.is_finished() && now.saturating_sub(s.heartbeat_at) > STALE_SECS
+}
+
+/// Tracks one task's heartbeat across polls to decide when it is really dead.
+pub struct StaleWatch {
+    confirm: std::time::Duration,
+    seen: Option<(u64, std::time::Instant)>,
+}
+
+impl StaleWatch {
+    pub fn new(confirm: std::time::Duration) -> Self {
+        StaleWatch {
+            confirm,
+            seen: None,
+        }
+    }
+
+    /// True once `s` has been stale with the same heartbeat for the whole confirm window.
+    pub fn dead(&mut self, s: &TaskState, now: u64) -> bool {
+        if !is_stale(s, now) {
+            self.seen = None;
+            return false;
+        }
+        match self.seen {
+            Some((beat, since)) if beat == s.heartbeat_at => since.elapsed() >= self.confirm,
+            _ => {
+                self.seen = Some((s.heartbeat_at, std::time::Instant::now()));
+                self.confirm.is_zero()
+            }
+        }
+    }
 }
 
 pub fn new_task_id() -> TaskId {
@@ -113,6 +167,29 @@ impl TaskStore {
         read_json(&self.task_dir(id).join("state.json"))
     }
 
+    /// Interrupt the task only if its file still holds what the caller judged dead;
+    /// if the owner wrote meanwhile, return that newer state and write nothing.
+    pub fn interrupt_if_unchanged(&self, seen: &TaskState) -> io::Result<TaskState> {
+        if let Some(current) = self.load(&seen.id)?
+            && (current.status != seen.status || current.heartbeat_at != seen.heartbeat_at)
+        {
+            return Ok(current);
+        }
+        self.interrupt(seen.clone())
+    }
+
+    /// Mark a task whose process is gone as interrupted, and save that.
+    pub fn interrupt(&self, mut s: TaskState) -> io::Result<TaskState> {
+        s.status = TaskStatus::Interrupted;
+        s.report = Some(format!(
+            "task: {}\nstatus: interrupted\nnote: the llm-bridge session running this task ended before it finished. \
+Changes made so far are kept; use revert_task to undo them.",
+            s.id
+        ));
+        self.save(&s)?;
+        Ok(s)
+    }
+
     pub fn recorder(&self, id: &str, project_root: &Path) -> io::Result<TaskRecorder> {
         let task_dir = self.task_dir(id);
         std::fs::create_dir_all(task_dir.join("snapshots"))?;
@@ -167,7 +244,8 @@ fn is_safe_id(id: &str) -> bool {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    // Per process: the owner and a waiter in another process may write the same file.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
     std::fs::rename(&tmp, path)
 }
@@ -291,7 +369,96 @@ mod tests {
             report: None,
             pid: 7,
             created_at: 1,
+            heartbeat_at: 0,
+            progress: None,
         }
+    }
+
+    #[test]
+    fn old_state_without_heartbeat_loads_and_is_stale() {
+        let (_d, p, store) = setup();
+        let dir = store.task_dir("old1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "id": "old1", "project_root": p.path(), "task": "x",
+            "status": "running", "report": null, "pid": 7, "created_at": 1
+        });
+        std::fs::write(dir.join("state.json"), json.to_string()).unwrap();
+        let s = store.load("old1").unwrap().unwrap();
+        assert_eq!(s.heartbeat_at, 0);
+        assert!(s.progress.is_none());
+        assert!(is_stale(&s, now_secs()));
+    }
+
+    #[test]
+    fn staleness_rules() {
+        let (_d, p, _store) = setup();
+        let now = 10_000;
+        let mut s = state("t", p.path());
+        s.heartbeat_at = now - STALE_SECS;
+        assert!(!is_stale(&s, now));
+        s.heartbeat_at = now - STALE_SECS - 1;
+        assert!(is_stale(&s, now));
+        s.status = TaskStatus::Success;
+        assert!(!is_stale(&s, now));
+    }
+
+    /// Review fix #2: the owner wrote again after we read: do not overwrite its state.
+    #[test]
+    fn interrupt_if_unchanged_skips_a_changed_state() {
+        let (_d, p, store) = setup();
+        let mut seen = state("t8", p.path());
+        seen.heartbeat_at = 100;
+        store.save(&seen).unwrap();
+        let mut fresh = seen.clone();
+        fresh.heartbeat_at = 200;
+        store.save(&fresh).unwrap();
+        let out = store.interrupt_if_unchanged(&seen).unwrap();
+        assert_eq!(out.status, TaskStatus::Running);
+        assert_eq!(out.heartbeat_at, 200);
+        assert_eq!(
+            store.load("t8").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+        // Unchanged since we read it: now it is interrupted.
+        let out = store.interrupt_if_unchanged(&fresh).unwrap();
+        assert_eq!(out.status, TaskStatus::Interrupted);
+    }
+
+    #[test]
+    fn stale_watch_needs_a_steady_stale_heartbeat() {
+        let (_d, p, _store) = setup();
+        let now = 10_000;
+        let mut s = state("t", p.path());
+        s.heartbeat_at = now - 120;
+        let mut quick = StaleWatch::new(std::time::Duration::ZERO);
+        assert!(quick.dead(&s, now));
+        let mut slow = StaleWatch::new(std::time::Duration::from_millis(150));
+        assert!(!slow.dead(&s, now));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // A new heartbeat restarts the observation, even if it is stale too.
+        let mut moved = s.clone();
+        moved.heartbeat_at = now - 100;
+        assert!(!slow.dead(&moved, now));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(slow.dead(&moved, now));
+        // A fresh heartbeat is never dead.
+        moved.heartbeat_at = now;
+        assert!(!slow.dead(&moved, now));
+    }
+
+    #[test]
+    fn interrupt_marks_and_saves() {
+        let (_d, p, store) = setup();
+        let s = state("t9", p.path());
+        store.save(&s).unwrap();
+        let out = store.interrupt(s).unwrap();
+        assert_eq!(out.status, TaskStatus::Interrupted);
+        assert!(out.report.as_deref().unwrap().contains("revert_task"));
+        assert_eq!(
+            store.load("t9").unwrap().unwrap().status,
+            TaskStatus::Interrupted
+        );
     }
 
     #[test]
