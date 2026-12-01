@@ -14,3 +14,4 @@ pub mod store;
 pub mod testing;
 pub mod tools;
 pub mod verify;
+pub mod wait;

@@ -5,8 +5,10 @@ use llm_bridge::codegraph::{CodegraphPool, detect_command};
 use llm_bridge::config::{self, Config};
 use llm_bridge::llm::LlmClient;
 use llm_bridge::manager::TaskManager;
+use llm_bridge::progress::state_text;
 use llm_bridge::server::Bridge;
-use llm_bridge::store::TaskStore;
+use llm_bridge::store::{TaskStore, now_secs};
+use llm_bridge::wait::{WaitEnd, wait_on_disk};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -49,6 +51,16 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Block until a delegated task ends, then print its report. Run it as a background
+    /// command so the agent is woken when it finishes, instead of polling await_task.
+    /// Exit codes: 0 = task ended, 2 = unknown task id, 3 = --timeout-secs passed first.
+    Wait {
+        /// Task id from delegate_task.
+        task_id: String,
+        /// Give up after this many seconds (default: wait as long as it takes).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+    },
 }
 
 /// Shown when someone runs the bare binary in a terminal instead of from an MCP client.
@@ -80,6 +92,39 @@ fn main() -> anyhow::Result<()> {
             force,
         }) => run_setup(true, path, target, verify, force),
         Some(Command::Uninit { path, target }) => run_setup(false, path, target, None, false),
+        Some(Command::Wait {
+            task_id,
+            timeout_secs,
+        }) => run_wait(&task_id, timeout_secs),
+    }
+}
+
+fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
+    let store = TaskStore::new(&config::data_dir())?;
+    // Test hook only: poll faster than the normal 2s.
+    let poll_ms = std::env::var("LLM_BRIDGE_WAIT_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2000);
+    let end = wait_on_disk(
+        &store,
+        task_id,
+        Duration::from_millis(poll_ms),
+        timeout_secs.map(Duration::from_secs),
+    );
+    match end {
+        Ok(WaitEnd::Finished(state)) => {
+            println!("{}", state_text(&state, now_secs()));
+            Ok(())
+        }
+        Ok(WaitEnd::TimedOut(state)) => {
+            println!("{}", state_text(&state, now_secs()));
+            std::process::exit(3);
+        }
+        Err(e) => {
+            eprintln!("llm-bridge wait: {e}");
+            std::process::exit(2);
+        }
     }
 }
 
