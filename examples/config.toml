@@ -15,7 +15,7 @@ reasoning_effort = "medium"
 max_tool_calls = 40         # tool calls per task before giving up (old name: max_tool_rounds)
 max_verify_attempts = 3     # verify runs per task (failures are fed back to the model)
 task_timeout_secs = 1800    # whole task, including queueing behind other tasks
-request_timeout_secs = 600  # one request to the model, including Strata's queue
+request_timeout_secs = 600  # give up when the model sends nothing for this long (answers stream, so long ones are fine)
 
 [codegraph]
 command = ""   # "" = auto-detect, "off" = disable, or a full path to the codegraph launcher

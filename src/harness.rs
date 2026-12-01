@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::{self, CodegraphClient};
 use crate::config::Limits;
-use crate::llm::{ChatBackend, ChatMessage, ToolDef};
+use crate::llm::{ChatBackend, ChatMessage, ChatRequest, ToolDef};
 use crate::prompt::{system_prompt, task_message};
 use crate::report::{RunStats, compute_changes, render};
 use crate::sandbox::Sandbox;
@@ -202,7 +202,10 @@ impl Run {
             let request_len = messages.len();
             let outcome = tokio::select! {
                 _ = cancel.cancelled() => return TaskStatus::Cancelled,
-                r = backend.chat(&messages, &tools) => r,
+                r = backend.chat(
+                    ChatRequest { messages: &messages, tools: &tools, reasoning_effort: None },
+                    &|_| {},
+                ) => r,
             };
             let outcome = match outcome {
                 Ok(o) => o,

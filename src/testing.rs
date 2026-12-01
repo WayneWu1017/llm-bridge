@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::llm::{
-    ChatBackend, ChatFuture, ChatMessage, ChatOutcome, FunctionCall, LlmError, ToolCall, ToolDef,
+    ChatBackend, ChatFuture, ChatMessage, ChatOutcome, ChatRequest, FunctionCall, LlmError,
+    ProgressFn, StreamPhase, ToolCall,
 };
 
 static CALL_ID: AtomicUsize = AtomicUsize::new(0);
@@ -36,6 +37,7 @@ pub fn raw_tool_turn(name: &str, args: &str) -> Result<ChatOutcome, LlmError> {
         prompt_tokens: 100,
         completion_tokens: 10,
         cache_n: Some(90),
+        reasoning_tokens: None,
     })
 }
 
@@ -62,6 +64,7 @@ pub fn multi_tool_turn(calls: &[(&str, serde_json::Value)]) -> Result<ChatOutcom
         prompt_tokens: 100,
         completion_tokens: 10,
         cache_n: Some(90),
+        reasoning_tokens: None,
     })
 }
 
@@ -69,7 +72,7 @@ pub fn multi_tool_turn(calls: &[(&str, serde_json::Value)]) -> Result<ChatOutcom
 pub struct PanickingBackend;
 
 impl ChatBackend for PanickingBackend {
-    fn chat<'a>(&'a self, _m: &'a [ChatMessage], _t: &'a [ToolDef]) -> ChatFuture<'a> {
+    fn chat<'a>(&'a self, _req: ChatRequest<'a>, _progress: ProgressFn<'a>) -> ChatFuture<'a> {
         Box::pin(async { panic!("backend exploded") })
     }
 }
@@ -86,6 +89,7 @@ pub fn text_turn(text: &str) -> Result<ChatOutcome, LlmError> {
         prompt_tokens: 100,
         completion_tokens: 10,
         cache_n: None,
+        reasoning_tokens: None,
     })
 }
 
@@ -94,6 +98,8 @@ pub struct ScriptedBackend {
     script: Mutex<VecDeque<Result<ChatOutcome, LlmError>>>,
     /// Every request's message list, in call order.
     pub requests: Mutex<Vec<Vec<ChatMessage>>>,
+    /// Every request's `reasoning_effort`, in call order.
+    pub efforts: Mutex<Vec<Option<String>>>,
     /// Sleep before answering each call.
     pub delay: Duration,
     active: AtomicUsize,
@@ -120,11 +126,18 @@ impl ScriptedBackend {
 }
 
 impl ChatBackend for ScriptedBackend {
-    fn chat<'a>(&'a self, messages: &'a [ChatMessage], _tools: &'a [ToolDef]) -> ChatFuture<'a> {
+    /// Reports one `Thinking` and one `Writing` delta per call, like a short streamed answer.
+    fn chat<'a>(&'a self, req: ChatRequest<'a>, progress: ProgressFn<'a>) -> ChatFuture<'a> {
         Box::pin(async move {
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(now, Ordering::SeqCst);
-            self.requests.lock().unwrap().push(messages.to_vec());
+            self.requests.lock().unwrap().push(req.messages.to_vec());
+            self.efforts
+                .lock()
+                .unwrap()
+                .push(req.reasoning_effort.map(String::from));
+            progress(StreamPhase::Thinking);
+            progress(StreamPhase::Writing);
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
