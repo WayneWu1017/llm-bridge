@@ -86,7 +86,7 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
 | Claude Code | `.mcp.json` | 註冊 `llm-bridge` |
 | Claude Code | `.claude/settings.local.json` | 預設啟用這個 server，允許它的工具和 `llm-bridge wait` 直接執行（不進 git，只影響你自己） |
 | Claude Code | `CLAUDE.md` | 委派說明段落 |
-| Codex | `.codex/config.toml` | `[mcp_servers.llm-bridge]` |
+| Codex | `.codex/config.toml` | `[mcp_servers.llm-bridge]`，並設 `default_tools_approval_mode = "approve"`（沒有這行時，`codex exec` 會拒絕呼叫 llm-bridge 的工具） |
 | Codex / Antigravity | `AGENTS.md` | 委派說明段落 |
 | Antigravity CLI | `.agents/plugins/llm-bridge/` | 工作區 plugin（`plugin.json` + `mcp_config.json`） |
 | 共用 | `.llm-bridge.toml` | `verify` 指令 |
@@ -95,6 +95,7 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
 - **不破壞既有內容：** 既有設定裡的其他 server、TOML 註解、說明檔原本的文字都會保留。任何一個檔案解析失敗，就整個中止，一個檔案都不寫。`uninit` 後專案會回到 init 前的狀態，只有一個例外：JSON 檔如果原本不是 2 格縮排，會被重新排版。
 - **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。
 - **Codex：** 要在 Codex 把這個專案設為 trusted，`.codex/config.toml` 才會生效。
+- **Claude Code：** 專案也要先被信任（在專案裡以互動模式開一次 Claude Code，接受信任對話框），`.claude/settings.local.json` 裡的允許規則才會生效。
 - **Antigravity CLI：** 實測過，在專案裡看得到 llm-bridge 的 5 個工具，專案外看不到。**Antigravity IDE** 是否也會讀 `.agents/plugins/` 還沒驗證。
 - **已經設定過的專案：** 升級 llm-bridge 後要重跑一次 `llm-bridge init`，才會更新說明段落（新的等待方式和任務分級）以及 Claude Code 的權限。
 
@@ -173,7 +174,7 @@ note: parse_percent now returns Result ...
 | Client | 做法 | 雲端呼叫次數 |
 |---|---|---|
 | Claude Code | Bash 工具設 `run_in_background: true`，指令結束時會收到通知 | 0 次輪詢 |
-| Antigravity CLI | `run_command` 設 `WaitMsBeforeAsync: 500`，然後結束這一輪，指令結束時會被自動叫醒 | 0 次輪詢 |
+| Antigravity CLI | `run_command` 設 `WaitMsBeforeAsync: 500` 和 `BypassSandbox: true`，然後結束這一輪，指令結束時會被自動叫醒。Antigravity 的 sandbox 看不到資料目錄，所以一定要設 `BypassSandbox` | 0 次輪詢 |
 | Codex CLI | 先 `exec_command`，再用 `write_stdin`（`chars` 留空、`yield_time_ms: 300000`）等待，指令一結束就會返回 | 每 5 分鐘最多 1 次 |
 | 其他 | `await_task` | 每 50 秒 1 次 |
 
@@ -230,3 +231,16 @@ cargo clippy --all-targets -- -D warnings
 | codegraph | 模型用 `codegraph_callers` 確認沒有其他呼叫端 |
 
 產出：+52 −3 行，除了題目要求的三種錯誤，還多處理了負數和超大數字，並加上 4 個新測試。
+
+### 2026-12-01：背景等待與 thinking 等級
+
+用 3 個 client 各自委派同一個小任務：在 Python 專案加上 `truncate_words(text, n)` 和 unittest。設定為 `reasoning: "low"`、`max_tool_calls: 15`、`wait_secs: 0`，然後照 init 寫入的說明在背景等待。
+
+| Client | 等待方式 | 地端任務 | 備註 |
+|---|---|---|---|
+| Claude Code 2.1.333 | Bash `run_in_background: true` 執行 `llm-bridge wait`，結束時收到通知 | success，6/15 tool calls，16s | 專案要先被信任，`settings.local.json` 的允許規則才生效 |
+| Codex CLI 0.169.0 | `exec_command` 執行 `llm-bridge wait`，接著 1 次 `write_stdin`，任務一結束就返回 | success，5/15 tool calls，12s | sandbox（workspace-write）讀得到資料目錄，沒有核准提示；MCP 工具需要 `default_tools_approval_mode = "approve"` |
+| Antigravity CLI 1.5.20 | `run_command` 加 `BypassSandbox: true` 執行 `llm-bridge wait` | success，13s | 不加 `BypassSandbox` 時，sandbox 看不到資料目錄，會出現 `unknown task id` |
+
+- 3 個任務的 verify 都是第一次就通過。報告顯示 `reasoning low`、單輪 context 約 2k tokens、輸出約 700 tokens，其中 reasoning 不到 100。
+- Strata 排隊實測：排在另一個請求後面的串流請求，約 10 秒就收到 header，之後每 10 秒收到一次 `: keep-alive`，直到輪到它。實測排隊長達 453 秒也不會因為閒置 timeout 而中斷。

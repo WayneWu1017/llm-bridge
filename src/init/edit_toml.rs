@@ -30,6 +30,10 @@ pub fn codex_add(existing: Option<&str>) -> Result<String, String> {
     if !ours.contains_key("tool_timeout_sec") {
         ours.insert("tool_timeout_sec", value(120));
     }
+    // Like Claude Code's allow rule: without it `codex exec` refuses our tools.
+    if !ours.contains_key("default_tools_approval_mode") {
+        ours.insert("default_tools_approval_mode", value("approve"));
+    }
     Ok(keep_eol(existing.unwrap_or(""), doc.to_string()))
 }
 
@@ -245,5 +249,34 @@ mod tests {
         assert!(!bridge_toml_is_generated(
             "verify = \"x\"\n\n[env]\nA = \"1\"\n"
         ));
+    }
+
+    #[test]
+    fn codex_add_preapproves_our_tools() {
+        let out = codex_add(None).unwrap();
+        let doc: DocumentMut = out.parse().unwrap();
+        assert_eq!(
+            get(
+                &doc,
+                &["mcp_servers", "llm-bridge", "default_tools_approval_mode"]
+            )
+            .as_str(),
+            Some("approve")
+        );
+    }
+
+    #[test]
+    fn codex_add_keeps_user_approval_mode() {
+        let orig = "[mcp_servers.llm-bridge]\ncommand = \"llm-bridge\"\ndefault_tools_approval_mode = \"prompt\"\n";
+        let out = codex_add(Some(orig)).unwrap();
+        let doc: DocumentMut = out.parse().unwrap();
+        assert_eq!(
+            get(
+                &doc,
+                &["mcp_servers", "llm-bridge", "default_tools_approval_mode"]
+            )
+            .as_str(),
+            Some("prompt")
+        );
     }
 }

@@ -86,10 +86,11 @@ fn wait_unknown_id_exits_2() {
     let d = tempfile::tempdir().unwrap();
     let out = wait_cmd(d.path(), &["nope"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unknown task id"),
-        "{out:?}"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown task id"), "{stderr}");
+    // A sandboxed agent (Antigravity) cannot see the data dir: say where we looked.
+    assert!(stderr.contains("sandbox"), "{stderr}");
+    assert!(stderr.contains(&d.path().display().to_string()), "{stderr}");
     assert!(out.stdout.is_empty());
 }
 

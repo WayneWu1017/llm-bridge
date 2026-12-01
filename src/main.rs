@@ -100,7 +100,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
-    let store = TaskStore::new(&config::data_dir())?;
+    let data_dir = config::data_dir();
+    let store = TaskStore::new(&data_dir)?;
     // Test hook only: poll faster than the normal 2s.
     let poll_ms = std::env::var("LLM_BRIDGE_WAIT_POLL_MS")
         .ok()
@@ -122,7 +123,11 @@ fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
             std::process::exit(3);
         }
         Err(e) => {
-            eprintln!("llm-bridge wait: {e}");
+            eprintln!(
+                "llm-bridge wait: {e}\nLooked in {}. If this runs inside an agent's sandbox \
+(e.g. Antigravity), that folder may be hidden from it: run the command outside the sandbox.",
+                data_dir.join("tasks").display()
+            );
             std::process::exit(2);
         }
     }
