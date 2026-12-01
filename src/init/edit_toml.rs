@@ -239,4 +239,11 @@ mod tests {
         assert_eq!(doc["verify"].as_str(), Some("b"));
         assert_eq!(doc["other"].as_integer(), Some(1));
     }
+
+    #[test]
+    fn bridge_toml_with_env_is_not_generated() {
+        assert!(!bridge_toml_is_generated(
+            "verify = \"x\"\n\n[env]\nA = \"1\"\n"
+        ));
+    }
 }

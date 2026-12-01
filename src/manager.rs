@@ -14,7 +14,7 @@ use crate::harness::{TaskInput, run_task};
 use crate::llm::ChatBackend;
 use crate::sandbox::Sandbox;
 use crate::store::{RevertReport, TaskId, TaskState, TaskStatus, TaskStore, new_task_id, now_secs};
-use crate::verify::resolve_verify;
+use crate::verify::{resolve_env, resolve_verify};
 
 #[derive(Debug, Clone)]
 pub struct DelegateRequest {
@@ -99,6 +99,7 @@ impl TaskManager {
             task: req.task,
             files: req.files,
             verify,
+            verify_env: resolve_env(&project),
         };
         let inner = self.inner.clone();
         let lock = self.project_lock(&root);

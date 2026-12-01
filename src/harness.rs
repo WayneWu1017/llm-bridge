@@ -29,6 +29,8 @@ pub struct TaskInput {
     pub task: String,
     pub files: Vec<String>,
     pub verify: Option<String>,
+    /// Extra environment for the verify command (the project's `[env]`, expanded).
+    pub verify_env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,7 +289,8 @@ impl Run {
         let remaining = Duration::from_secs(limits.task_timeout_secs)
             .saturating_sub(started.elapsed())
             .max(Duration::from_secs(10));
-        let result = run_verify_cancellable(cmd, self.sb.root(), remaining, cancel).await;
+        let result =
+            run_verify_cancellable(cmd, self.sb.root(), remaining, cancel, &input.verify_env).await;
         if cancel.is_cancelled() {
             return FinishOutcome::Done(TaskStatus::Cancelled);
         }
@@ -430,6 +433,7 @@ mod tests {
             task: "change hello to bye".into(),
             files: vec!["src/a.txt".into()],
             verify: verify.map(String::from),
+            verify_env: Vec::new(),
         }
     }
 
