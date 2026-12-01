@@ -11,7 +11,7 @@ use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::llm::LlmClient;
-use crate::manager::{DelegateRequest, TaskManager};
+use crate::manager::{CancelOutcome, DelegateRequest, TaskManager};
 use crate::store::TaskState;
 
 pub const DEFAULT_WAIT_SECS: u64 = 45;
@@ -134,8 +134,21 @@ impl Bridge {
         &self,
         Parameters(p): Parameters<TaskIdParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        match self.manager.cancel(&p.task_id) {
-            Ok(()) => ok(format!("task: {}\ncancel requested", p.task_id)),
+        let id = &p.task_id;
+        match self.manager.cancel(id).await {
+            Ok(CancelOutcome::AlreadyFinished(s)) => ok(format!(
+                "task: {id}\nstatus: {}\nnote: already finished; nothing to cancel",
+                s.status.as_str()
+            )),
+            Ok(CancelOutcome::Stopped(s)) => ok(s
+                .report
+                .unwrap_or_else(|| format!("task: {id}\nstatus: {}", s.status.as_str()))),
+            Ok(CancelOutcome::Stopping) => {
+                ok(format!("task: {id}\ncancel requested; still stopping"))
+            }
+            Ok(CancelOutcome::OtherSession) => fail(format!(
+                "task '{id}' runs in another llm-bridge session (another client); cancel it from there"
+            )),
             Err(e) => fail(e),
         }
     }

@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::progress::Progress;
+
 pub type TaskId = String;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,23 @@ pub struct TaskState {
     pub report: Option<String>,
     pub pid: u32,
     pub created_at: u64,
+    /// Unix seconds of the owning process's last write while the task was unfinished.
+    /// Missing in files written before heartbeats existed (reads as 0 = stale).
+    #[serde(default)]
+    pub heartbeat_at: u64,
+    /// Last known progress, written with each heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+}
+
+/// The owning process rewrites an unfinished task's state this often.
+pub const HEARTBEAT_SECS: u64 = 15;
+/// An unfinished task whose heartbeat is older than this has lost its process.
+pub const STALE_SECS: u64 = 60;
+
+/// True for an unfinished task whose owner stopped writing heartbeats.
+pub fn is_stale(s: &TaskState, now: u64) -> bool {
+    !s.status.is_finished() && now.saturating_sub(s.heartbeat_at) > STALE_SECS
 }
 
 pub fn new_task_id() -> TaskId {
@@ -111,6 +130,18 @@ impl TaskStore {
             return Ok(None);
         }
         read_json(&self.task_dir(id).join("state.json"))
+    }
+
+    /// Mark a task whose process is gone as interrupted, and save that.
+    pub fn interrupt(&self, mut s: TaskState) -> io::Result<TaskState> {
+        s.status = TaskStatus::Interrupted;
+        s.report = Some(format!(
+            "task: {}\nstatus: interrupted\nnote: the llm-bridge session running this task ended before it finished. \
+Changes made so far are kept; use revert_task to undo them.",
+            s.id
+        ));
+        self.save(&s)?;
+        Ok(s)
     }
 
     pub fn recorder(&self, id: &str, project_root: &Path) -> io::Result<TaskRecorder> {
@@ -291,7 +322,52 @@ mod tests {
             report: None,
             pid: 7,
             created_at: 1,
+            heartbeat_at: 0,
+            progress: None,
         }
+    }
+
+    #[test]
+    fn old_state_without_heartbeat_loads_and_is_stale() {
+        let (_d, p, store) = setup();
+        let dir = store.task_dir("old1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "id": "old1", "project_root": p.path(), "task": "x",
+            "status": "running", "report": null, "pid": 7, "created_at": 1
+        });
+        std::fs::write(dir.join("state.json"), json.to_string()).unwrap();
+        let s = store.load("old1").unwrap().unwrap();
+        assert_eq!(s.heartbeat_at, 0);
+        assert!(s.progress.is_none());
+        assert!(is_stale(&s, now_secs()));
+    }
+
+    #[test]
+    fn staleness_rules() {
+        let (_d, p, _store) = setup();
+        let now = 10_000;
+        let mut s = state("t", p.path());
+        s.heartbeat_at = now - STALE_SECS;
+        assert!(!is_stale(&s, now));
+        s.heartbeat_at = now - STALE_SECS - 1;
+        assert!(is_stale(&s, now));
+        s.status = TaskStatus::Success;
+        assert!(!is_stale(&s, now));
+    }
+
+    #[test]
+    fn interrupt_marks_and_saves() {
+        let (_d, p, store) = setup();
+        let s = state("t9", p.path());
+        store.save(&s).unwrap();
+        let out = store.interrupt(s).unwrap();
+        assert_eq!(out.status, TaskStatus::Interrupted);
+        assert!(out.report.as_deref().unwrap().contains("revert_task"));
+        assert_eq!(
+            store.load("t9").unwrap().unwrap().status,
+            TaskStatus::Interrupted
+        );
     }
 
     #[test]
