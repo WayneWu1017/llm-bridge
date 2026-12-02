@@ -259,9 +259,11 @@ fn apply_exclude(plan: ExcludePlan) -> Result<Action, String> {
                 Action::Created
             })
         }
+        // Nothing of ours is left. Keep the file, empty: it may have been the user's, and
+        // git reads an empty exclude file like a missing one.
         None => {
-            std::fs::remove_file(&plan.path).map_err(err)?;
-            Ok(Action::Removed)
+            write_atomic(&plan.path, "").map_err(err)?;
+            Ok(Action::Updated)
         }
     }
 }
@@ -284,7 +286,7 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         let o = old.as_deref();
         if !wanted.contains(&kind) {
             let Some(old_text) = o else { continue };
-            if still_needed(kind, &root, &opts.targets) {
+            if section_needed_elsewhere(kind, &path, &root, &opts.targets) {
                 continue;
             }
             // Local mode never edits a tracked file, even to take our own section out of it.
@@ -385,16 +387,19 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         );
     }
 
-    let mut files = apply(plan)?;
-    if let Some(ep) = exclude_plan {
-        let action = apply_exclude(ep)?;
-        if opts.local || action != Action::Unchanged {
-            files.push(FileResult {
+    // The exclude list goes first: a file must never exist, even for a moment, without it.
+    let exclude_row = match exclude_plan {
+        Some(ep) => {
+            let action = apply_exclude(ep)?;
+            (opts.local || action != Action::Unchanged).then(|| FileResult {
                 rel: EXCLUDE_REL.to_string(),
                 action,
-            });
+            })
         }
-    }
+        None => None,
+    };
+    let mut files = apply(plan)?;
+    files.extend(exclude_row);
     if files
         .iter()
         .any(|f| f.rel == Kind::AgRule.rel() && f.action == Action::Removed)
@@ -418,6 +423,9 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
         let Some(old) = read_existing(&path, rel)? else {
             continue;
         };
+        if section_needed_elsewhere(kind, &path, &root, &opts.targets) {
+            continue;
+        }
         let after = remove_text(kind, &old).map_err(|e| format!("{rel}: {e}"))?;
         let change = match after {
             Some(text) => Change::Write(text),
@@ -467,6 +475,19 @@ fn remove_text(kind: Kind, old: &str) -> Result<Option<String>, String> {
         Kind::BridgeToml if edit_toml::bridge_toml_is_generated(old) => Ok(None),
         Kind::BridgeToml => Ok(Some(old.to_string())),
     }
+}
+
+/// `still_needed`, also when CLAUDE.md is a symlink to AGENTS.md: the section in it is then
+/// the one Codex and Antigravity read.
+fn section_needed_elsewhere(kind: Kind, path: &Path, root: &Path, removing: &[Target]) -> bool {
+    if still_needed(kind, root, removing) {
+        return true;
+    }
+    kind == Kind::ClaudeMd
+        && crate::sandbox::Sandbox::new(root)
+            .and_then(|sb| sb.resolve_new(Kind::AgentsMd.rel()))
+            .is_ok_and(|agents| agents == path)
+        && still_needed(Kind::AgentsMd, root, removing)
 }
 
 /// Shared files stay while a target that is not being removed still uses them.
@@ -1202,5 +1223,52 @@ mod tests {
         let notes = o.notes.join("\n");
         assert!(notes.contains("CLAUDE.md is tracked"), "{notes}");
         assert!(notes.contains("AGENTS.md is tracked"), "{notes}");
+    }
+
+    #[test]
+    fn uninit_keeps_a_preexisting_empty_exclude_file() {
+        let d = repo();
+        let p = d.path();
+        std::fs::create_dir_all(p.join(".git/info")).unwrap();
+        std::fs::write(p.join(".git/info/exclude"), "").unwrap();
+        run_init(&local_opts(p)).unwrap();
+        run_uninit(&opts(p)).unwrap();
+        assert!(p.join(".git/info/exclude").is_file());
+        assert_eq!(exclude_text(p), "");
+    }
+
+    #[test]
+    fn exclude_is_written_before_the_project_files() {
+        let d = repo();
+        let p = d.path();
+        // A folder where the temp file of the exclude write goes: that write fails.
+        std::fs::create_dir_all(p.join(".git/info/exclude.llm-bridge-tmp")).unwrap();
+        let err = run_init(&local_opts(p)).unwrap_err();
+        assert!(err.contains("exclude"), "{err}");
+        assert!(
+            !p.join(".mcp.json").exists(),
+            "files appeared without being excluded"
+        );
+    }
+
+    #[test]
+    fn symlinked_claude_md_does_not_lose_the_section_codex_reads() {
+        let d = repo();
+        let p = d.path();
+        std::fs::write(p.join("AGENTS.md"), "# Rules\n").unwrap();
+        if !try_symlink(&p.join("AGENTS.md"), &p.join("CLAUDE.md")) {
+            return;
+        }
+        run_init(&opts(p)).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+        // Claude goes local, Codex and Antigravity stay shared: AGENTS.md is still theirs.
+        let mut o = local_opts(p);
+        o.targets = vec![Target::Claude];
+        run_init(&o).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+        let mut u = opts(p);
+        u.targets = vec![Target::Claude];
+        run_uninit(&u).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
     }
 }

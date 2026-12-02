@@ -68,13 +68,27 @@ fn set_developer_instructions(doc: &mut DocumentMut, text: &str) -> Result<(), S
     let parsed: DocumentMut = format!("v = {escaped}\n")
         .parse()
         .map_err(|e| format!("developer_instructions: {e}"))?;
-    doc.insert("developer_instructions", parsed["v"].clone());
+    // Keep what the user put around the value, such as a trailing comment.
+    let decor = doc
+        .get("developer_instructions")
+        .and_then(|item| item.as_value())
+        .map(|v| v.decor().clone());
+    let mut item = parsed["v"].clone();
+    if let (Some(decor), Some(v)) = (decor, item.as_value_mut()) {
+        *v.decor_mut() = decor;
+    }
+    doc.insert("developer_instructions", item);
     Ok(())
 }
 
 /// Take our section out of `developer_instructions`; the key goes when nothing is left.
 fn strip_guidance(doc: &mut DocumentMut) -> Result<(), String> {
-    let Some(current) = developer_instructions(doc)? else {
+    // Not ours to judge when it is not even a string: leave it alone.
+    let Some(current) = doc
+        .get("developer_instructions")
+        .and_then(|item| item.as_str())
+        .map(String::from)
+    else {
         return Ok(());
     };
     if !current.contains(markdown::START) {
@@ -406,5 +420,21 @@ mod tests {
         let text = get(&doc, &["developer_instructions"]).as_str().unwrap();
         assert!(!text.contains('\r'), "{text:?}");
         assert_eq!(codex_remove(&once).unwrap().as_deref(), Some(orig));
+    }
+
+    #[test]
+    fn codex_local_keeps_the_comment_on_the_users_value() {
+        let orig = "developer_instructions = \"mine\"  # note\n";
+        let local = codex_add(Some(orig), true).unwrap();
+        assert!(local.contains("# note"), "{local}");
+        assert_eq!(codex_remove(&local).unwrap().as_deref(), Some(orig));
+    }
+
+    #[test]
+    fn non_string_developer_instructions_is_left_alone_when_not_local() {
+        let orig = "developer_instructions = 3\n";
+        let out = codex_add(Some(orig), false).unwrap();
+        assert!(out.contains("developer_instructions = 3"), "{out}");
+        assert_eq!(codex_remove(orig).unwrap().as_deref(), Some(orig));
     }
 }

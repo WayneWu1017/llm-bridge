@@ -30,6 +30,7 @@
 - **已追蹤的 `CLAUDE.md` / `AGENTS.md` 裡有一般模式留下的段落：** `--local` 不動它們（反目標優先於「移走另一種形式」），只在輸出裡提醒「這個檔案已被追蹤、段落還在，說明會載入兩次，請自己移除」。沒被追蹤的檔案照常切換。（最終審查發現的缺口。）
 - **Codex 的 `developer_instructions` 寫成單行字串**（換行用 `
 ` 跳脫），這樣 CRLF 的 `config.toml` 不會被改寫換行而每次都變。
+- **exclude 檔的處理：** 先寫 exclude 再寫專案檔（失敗時不會有沒被排除的檔案）；移除我們的區塊後即使檔案空了也保留（可能原本就是使用者的，git 把空檔當沒有）。`CLAUDE.md` 是指向 `AGENTS.md` 的 symlink 時，只要 Codex / Antigravity 還用一般模式，就不移除那一段。使用者 `developer_instructions` 那行的行尾註解保留。
 - **hook 的識別：** 我們加的 hook 項目，`command` 就是 `llm-bridge guidance`。`init` 只增刪這一項，使用者自己的其他 hook 和設定保留；`SessionStart` 在 resume / clear / compact 也會觸發，所以說明會在每次這些時刻重新注入，這是預期行為。
 - **新子命令 `llm-bridge guidance`：** 把 `markdown::guidance()` 印到 stdout，沒有其他輸出，結束碼 0。
 - **模式切換：** 每次 `init` 只留下一種形式的說明。從一般模式改跑 `--local`（或反過來）時，先移除另一種形式的說明（`CLAUDE.md` / `AGENTS.md` 的段落，或 SessionStart hook、`developer_instructions`、`.agents/rules/llm-bridge.md`），避免同一份說明被載入兩次。
