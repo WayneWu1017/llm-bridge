@@ -164,6 +164,7 @@ impl TaskManager {
             created_at: now_secs(),
             heartbeat_at: now_secs(),
             progress: None,
+            runs: 1,
         };
         self.inner.store.save(&state).map_err(|e| e.to_string())?;
         let slot: Slot = Arc::new(Mutex::new(Persisted {
@@ -209,6 +210,7 @@ impl TaskManager {
             reasoning_effort,
             max_tool_calls,
             timeout_secs,
+            resume: None,
         };
         let inner = self.inner.clone();
         tokio::spawn(heartbeat(inner.clone(), slot.clone(), sink.clone()));
@@ -780,6 +782,7 @@ mod tests {
                 created_at: 0,
                 heartbeat_at,
                 progress: None,
+                runs: 1,
             })
             .unwrap();
     }
@@ -931,6 +934,7 @@ mod tests {
             created_at: 0,
             heartbeat_at: now_secs(),
             progress: None,
+            runs: 1,
         };
         let slot: Slot = Arc::new(Mutex::new(Persisted {
             state,

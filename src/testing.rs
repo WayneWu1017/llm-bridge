@@ -100,6 +100,8 @@ pub struct ScriptedBackend {
     pub requests: Mutex<Vec<Vec<ChatMessage>>>,
     /// Every request's `reasoning_effort`, in call order.
     pub efforts: Mutex<Vec<Option<String>>>,
+    /// Cancelled right after a call has been answered (to cancel "mid-turn" in tests).
+    pub cancel_after_call: Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Every request's `thinking_budget`, in call order.
     pub budgets: Mutex<Vec<Option<u32>>>,
     /// Sleep before answering each call.
@@ -119,6 +121,11 @@ impl ScriptedBackend {
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    pub fn with_cancel_after_call(self, token: tokio_util::sync::CancellationToken) -> Self {
+        *self.cancel_after_call.lock().unwrap() = Some(token);
         self
     }
 
@@ -145,6 +152,9 @@ impl ChatBackend for ScriptedBackend {
                 tokio::time::sleep(self.delay).await;
             }
             self.active.fetch_sub(1, Ordering::SeqCst);
+            if let Some(token) = self.cancel_after_call.lock().unwrap().as_ref() {
+                token.cancel();
+            }
             self.script
                 .lock()
                 .unwrap()

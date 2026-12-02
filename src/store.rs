@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::llm::ChatMessage;
 use crate::progress::Progress;
 use crate::sandbox::BRIDGE_DIR;
 
@@ -59,6 +60,24 @@ pub struct TaskState {
     /// Last known progress, written with each heartbeat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    /// How many times the task has been started: 1, plus one per `continue_task`.
+    #[serde(default = "first_run")]
+    pub runs: u32,
+}
+
+fn first_run() -> u32 {
+    1
+}
+
+/// What `continue_task` needs to start a task again, saved when it is first delegated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedInput {
+    pub task: String,
+    pub files: Vec<String>,
+    pub verify: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub max_tool_calls: u32,
+    pub timeout_secs: u64,
 }
 
 /// The owning process rewrites an unfinished task's state this often.
@@ -217,10 +236,7 @@ impl TaskStore {
         std::fs::create_dir_all(&dir)?;
         let ignore = project_root.join(BRIDGE_DIR).join(".gitignore");
         if !ignore.exists() {
-            std::fs::write(
-                &ignore, "*
-",
-            )?;
+            std::fs::write(&ignore, "*\n")?;
         }
         std::fs::write(
             self.index.join(id),
@@ -239,6 +255,55 @@ impl TaskStore {
             Some(dir) => read_json(&dir.join("state.json")),
             None => Ok(None),
         }
+    }
+
+    pub fn save_input(&self, id: &str, input: &SavedInput) -> io::Result<()> {
+        match self.locate(id) {
+            Some(dir) => write_json_atomic(&dir.join("input.json"), input),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "unknown task")),
+        }
+    }
+
+    pub fn load_input(&self, id: &str) -> io::Result<Option<SavedInput>> {
+        match self.locate(id) {
+            Some(dir) => read_json(&dir.join("input.json")),
+            None => Ok(None),
+        }
+    }
+
+    /// Append `msgs` to the task's conversation (`messages.jsonl`, one message per line).
+    pub fn append_messages(&self, id: &str, msgs: &[ChatMessage]) -> io::Result<()> {
+        use std::io::Write;
+        let Some(dir) = self.locate(id) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown task"));
+        };
+        let mut text = String::new();
+        for m in msgs {
+            text.push_str(&serde_json::to_string(m)?);
+            text.push('\n');
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("messages.jsonl"))?;
+        f.write_all(text.as_bytes())
+    }
+
+    /// The saved conversation; None when the task never saved one.
+    pub fn load_messages(&self, id: &str) -> io::Result<Option<Vec<ChatMessage>>> {
+        let Some(dir) = self.locate(id) else {
+            return Ok(None);
+        };
+        let text = match std::fs::read_to_string(dir.join("messages.jsonl")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).map_err(io::Error::from))
+            .collect::<io::Result<Vec<_>>>()
+            .map(Some)
     }
 
     /// Interrupt the task only if its file still holds what the caller judged dead;
@@ -267,7 +332,14 @@ Changes made so far are kept; use revert_task to undo them.",
     pub fn recorder(&self, id: &str, project_root: &Path) -> io::Result<TaskRecorder> {
         let task_dir = self.locate_or_create(id, project_root)?;
         std::fs::create_dir_all(task_dir.join("snapshots"))?;
-        let manifest = read_json(&task_dir.join("manifest.json"))?.unwrap_or_default();
+        let mut manifest: Manifest =
+            read_json(&task_dir.join("manifest.json"))?.unwrap_or_default();
+        if manifest.finalized {
+            // A continued run starts again: until it finalizes, there is no baseline to
+            // detect later edits against.
+            manifest.finalized = false;
+            write_json_atomic(&task_dir.join("manifest.json"), &manifest)?;
+        }
         Ok(TaskRecorder {
             inner: Arc::new(Mutex::new(RecorderInner {
                 task_dir,
@@ -449,6 +521,7 @@ mod tests {
             created_at: 1,
             heartbeat_at: 0,
             progress: None,
+            runs: 1,
         }
     }
 
@@ -485,12 +558,7 @@ mod tests {
     fn gitignore_is_not_overwritten() {
         let (_d, p, store) = setup();
         std::fs::create_dir_all(p.path().join(".llm-bridge")).unwrap();
-        std::fs::write(
-            p.path().join(".llm-bridge/.gitignore"),
-            "custom
-",
-        )
-        .unwrap();
+        std::fs::write(p.path().join(".llm-bridge/.gitignore"), "custom\n").unwrap();
         store.save(&state("t1", p.path())).unwrap();
         assert_eq!(
             std::fs::read_to_string(p.path().join(".llm-bridge/.gitignore")).unwrap(),
@@ -550,10 +618,7 @@ mod tests {
             .iter()
             .map(|x| x.display().to_string())
             .collect();
-        let text = places.join(
-            "
-",
-        );
+        let text = places.join("\n");
         assert!(text.contains(".llm-bridge"), "{text}");
         assert!(text.contains("index"), "{text}");
         assert!(text.contains("tasks"), "{text}");
@@ -630,6 +695,75 @@ mod tests {
         // A fresh heartbeat is never dead.
         moved.heartbeat_at = now;
         assert!(!slow.dead(&moved, now));
+    }
+
+    #[test]
+    fn messages_roundtrip_and_append() {
+        let (_d, p, store) = setup();
+        store.save(&state("m1", p.path())).unwrap();
+        assert!(store.load_messages("m1").unwrap().is_none());
+        store
+            .append_messages("m1", &[ChatMessage::system("s"), ChatMessage::user("u")])
+            .unwrap();
+        store
+            .append_messages("m1", &[ChatMessage::tool_result("c1", "r")])
+            .unwrap();
+        let got = store.load_messages("m1").unwrap().unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ChatMessage::system("s"),
+                ChatMessage::user("u"),
+                ChatMessage::tool_result("c1", "r")
+            ]
+        );
+    }
+
+    #[test]
+    fn input_roundtrip() {
+        let (_d, p, store) = setup();
+        store.save(&state("i1", p.path())).unwrap();
+        assert!(store.load_input("i1").unwrap().is_none());
+        let input = SavedInput {
+            task: "t".into(),
+            files: vec!["a".into()],
+            verify: Some("make".into()),
+            reasoning_effort: Some("low".into()),
+            max_tool_calls: 15,
+            timeout_secs: 600,
+        };
+        store.save_input("i1", &input).unwrap();
+        assert_eq!(store.load_input("i1").unwrap(), Some(input));
+    }
+
+    #[test]
+    fn old_state_without_runs_reads_as_one() {
+        let (d, p, store) = setup();
+        let dir = d.path().join("tasks/r1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "id": "r1", "project_root": p.path(), "task": "x",
+            "status": "success", "report": "r", "pid": 7, "created_at": 1
+        });
+        std::fs::write(dir.join("state.json"), json.to_string()).unwrap();
+        assert_eq!(store.load("r1").unwrap().unwrap().runs, 1);
+    }
+
+    #[test]
+    fn recorder_reopen_unfinalizes() {
+        let (_d, p, store) = setup();
+        let f = p.path().join("a.txt");
+        std::fs::write(&f, "before").unwrap();
+        let rec = store.recorder("t1", p.path()).unwrap();
+        rec.before_write(&f).unwrap();
+        std::fs::write(&f, "run 1 edit").unwrap();
+        rec.finalize().unwrap();
+        // A second run starts and changes the file again, then dies without finalizing.
+        let _rec2 = store.recorder("t1", p.path()).unwrap();
+        std::fs::write(&f, "run 2 edit").unwrap();
+        let r = store.revert("t1", false).unwrap();
+        assert_eq!(r.restored, vec!["a.txt".to_string()], "{r:?}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "before");
     }
 
     #[test]

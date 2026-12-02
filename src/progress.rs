@@ -157,6 +157,7 @@ mod tests {
             created_at: 0,
             heartbeat_at: 0,
             progress,
+            runs: 1,
         }
     }
 

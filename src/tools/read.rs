@@ -135,8 +135,7 @@ pub(crate) mod tests {
     }
 
     fn write_sized(d: &tempfile::TempDir, name: &str, bytes: usize) {
-        let line = "0123456789abcdef
-";
+        let line = "0123456789abcdef\n";
         let mut text = line.repeat(bytes / line.len() + 1);
         text.truncate(bytes);
         std::fs::write(d.path().join(name), text).unwrap();

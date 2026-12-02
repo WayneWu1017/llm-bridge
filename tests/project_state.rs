@@ -32,6 +32,7 @@ fn bridge_dir_is_invisible_to_git() {
         created_at: 0,
         heartbeat_at: 0,
         progress: None,
+        runs: 1,
     };
     store.save(&state).unwrap();
     let rec = store.recorder("t1", proj.path()).unwrap();

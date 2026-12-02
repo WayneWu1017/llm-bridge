@@ -170,8 +170,7 @@ mod tests {
         std::fs::write(
             &p,
             "[llm]
-thinking_budget = 0
-",
+thinking_budget = 0\n",
         )
         .unwrap();
         assert_eq!(Config::load_from(&p).unwrap().llm.thinking_budget, 0);

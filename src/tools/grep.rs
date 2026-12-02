@@ -136,18 +136,8 @@ mod tests {
     fn grep_skips_bridge_dir() {
         let (d, sb) = project();
         std::fs::create_dir_all(d.path().join(".llm-bridge/tasks")).unwrap();
-        std::fs::write(
-            d.path().join(".llm-bridge/tasks/s.json"),
-            "needle
-",
-        )
-        .unwrap();
-        std::fs::write(
-            d.path().join("src/a.txt"),
-            "needle
-",
-        )
-        .unwrap();
+        std::fs::write(d.path().join(".llm-bridge/tasks/s.json"), "needle\n").unwrap();
+        std::fs::write(d.path().join("src/a.txt"), "needle\n").unwrap();
         let out = grep(&sb, "needle", None, None).unwrap();
         assert!(out.contains("src/a.txt"));
         assert!(!out.contains(".llm-bridge"), "{out}");
@@ -156,11 +146,7 @@ mod tests {
     #[test]
     fn grep_truncates_long_lines() {
         let (d, sb) = project();
-        let long = format!(
-            "needle {}
-",
-            "x".repeat(1000)
-        );
+        let long = format!("needle {}\n", "x".repeat(1000));
         std::fs::write(d.path().join("src/min.js"), long).unwrap();
         let out = grep(&sb, "needle", None, None).unwrap();
         let line = out.lines().next().unwrap();
@@ -176,11 +162,7 @@ mod tests {
     #[test]
     fn grep_keeps_lines_at_the_limit() {
         let (d, sb) = project();
-        let text = format!(
-            "{}
-",
-            "y".repeat(MAX_GREP_LINE_CHARS)
-        );
+        let text = format!("{}\n", "y".repeat(MAX_GREP_LINE_CHARS));
         std::fs::write(d.path().join("src/ok.txt"), text).unwrap();
         let out = grep(&sb, "y", None, None).unwrap();
         assert!(!out.contains('…'), "{out}");
