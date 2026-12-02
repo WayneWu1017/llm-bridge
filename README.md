@@ -272,4 +272,6 @@ cargo clippy --all-targets -- -D warnings
 | `revert_task` | 兩個檔案都還原到第 1 次 run 之前 |
 | 工具 | MCP 工具清單是 6 個（多了 `continue_task`） |
 
-Antigravity 不加 `BypassSandbox`、用單一 `wait <id1> <id2>` 等兩件任務這一項還沒有實機驗證，結果見下一次更新。`thinking_budget` 有單元測試確認請求內容，沒有另外在 Strata 端觀察。
+Antigravity CLI（`agy --dangerously-skip-permissions -p`）也驗證了：在專案目錄裡不加 `BypassSandbox`，先用 `delegate_task`（`wait_secs: 0`）派 2 件任務，再用**一個**背景指令 `llm-bridge wait <id1> <id2>` 等全部。結果兩個任務都 `success`（`calc.py` +8、`text.py` +4），agy 只被叫醒一次（畫面顯示 `waiting for 1 background task(s)`）。任務紀錄都在專案內的 `.llm-bridge/tasks/`，`git status` 看不到它。
+
+還沒驗證的兩件事：`next dev`、`vite` 這類 watch 模式在任務執行期間（heartbeat 每 15 秒改寫一次專案內的 state.json）會不會被觸發重新編譯；`thinking_budget` 有單元測試確認請求內容，但沒有另外在 Strata 端觀察。
