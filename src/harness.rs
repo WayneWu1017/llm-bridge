@@ -57,7 +57,7 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
     vec![
         def(
             "read_file",
-            "Read a text file with line numbers (max 400 lines per call).",
+            "Read a text file with line numbers (max 400 lines per call). Files over 256 KiB need start_line/end_line; find the part with grep first.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": "Path relative to the repository root"},
                 "start_line": {"type": "integer", "description": "First line to show (1-based)"},

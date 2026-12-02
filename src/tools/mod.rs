@@ -8,6 +8,10 @@ use crate::sandbox::SandboxError;
 
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 32_000;
 pub const MAX_READ_LINES: usize = 400;
+/// `read_file` refuses a larger file unless it is given a line range.
+pub const MAX_WHOLE_READ_BYTES: usize = 256 * 1024;
+/// `grep` cuts a matching line longer than this (minified bundles, lockfiles).
+pub const MAX_GREP_LINE_CHARS: usize = 300;
 
 /// Errors are shown to the model as tool results, so messages say what to do next.
 #[derive(Debug, thiserror::Error)]

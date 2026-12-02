@@ -3,7 +3,7 @@
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks};
 
-use super::{ToolError, looks_binary, truncate_output};
+use super::{MAX_GREP_LINE_CHARS, ToolError, looks_binary, truncate_output};
 use crate::sandbox::Sandbox;
 
 pub const MAX_GREP_MATCHES: usize = 100;
@@ -47,7 +47,7 @@ pub fn grep(
             &matcher,
             entry.path(),
             sinks::Lossy(|lnum, line| {
-                file_hits.push(format!("{rel}:{lnum}: {}", line.trim_end()));
+                file_hits.push(format!("{rel}:{lnum}: {}", cut_line(line.trim_end())));
                 Ok(true)
             }),
         );
@@ -76,6 +76,14 @@ pub fn grep(
         ));
     }
     Ok(truncate_output(out))
+}
+
+/// At most [`MAX_GREP_LINE_CHARS`] characters, with `…` when something was cut.
+fn cut_line(line: &str) -> String {
+    match line.char_indices().nth(MAX_GREP_LINE_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
 }
 
 fn is_binary_file(path: &std::path::Path) -> bool {
@@ -120,6 +128,39 @@ mod tests {
         let out = grep(&sb, "hit", None, None).unwrap();
         assert_eq!(out.lines().filter(|l| l.starts_with("src/")).count(), 100);
         assert!(out.contains("more matches"));
+    }
+
+    #[test]
+    fn grep_truncates_long_lines() {
+        let (d, sb) = project();
+        let long = format!(
+            "needle {}
+",
+            "x".repeat(1000)
+        );
+        std::fs::write(d.path().join("src/min.js"), long).unwrap();
+        let out = grep(&sb, "needle", None, None).unwrap();
+        let line = out.lines().next().unwrap();
+        let prefix = "src/min.js:1: ";
+        assert!(line.starts_with(prefix), "{line}");
+        assert!(line.ends_with('…'), "{line}");
+        assert_eq!(
+            line.chars().count(),
+            prefix.chars().count() + MAX_GREP_LINE_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn grep_keeps_lines_at_the_limit() {
+        let (d, sb) = project();
+        let text = format!(
+            "{}
+",
+            "y".repeat(MAX_GREP_LINE_CHARS)
+        );
+        std::fs::write(d.path().join("src/ok.txt"), text).unwrap();
+        let out = grep(&sb, "y", None, None).unwrap();
+        assert!(!out.contains('…'), "{out}");
     }
 
     #[test]

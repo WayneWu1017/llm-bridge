@@ -1,6 +1,6 @@
 //! read_file and list_dir.
 
-use super::{MAX_READ_LINES, ToolError, looks_binary, truncate_output};
+use super::{MAX_READ_LINES, MAX_WHOLE_READ_BYTES, ToolError, looks_binary, truncate_output};
 use crate::sandbox::Sandbox;
 
 /// File contents with 1-based line numbers, at most [`MAX_READ_LINES`] lines per call.
@@ -14,6 +14,13 @@ pub fn read_file(
     if abs.is_dir() {
         return Err(ToolError::Invalid(format!(
             "'{path}' is a directory; use list_dir"
+        )));
+    }
+    let size = std::fs::metadata(&abs)?.len();
+    if size > MAX_WHOLE_READ_BYTES as u64 && start_line.is_none() && end_line.is_none() {
+        return Err(ToolError::Invalid(format!(
+            "'{path}' is {} (too large to read whole). Find what you need with grep, then read a range with start_line/end_line.",
+            human_size(size)
         )));
     }
     let bytes = std::fs::read(&abs)?;
@@ -41,6 +48,14 @@ pub fn read_file(
         ));
     }
     Ok(truncate_output(out))
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
 }
 
 /// One level of a directory, honoring .gitignore. Directories end with `/`.
@@ -116,6 +131,43 @@ pub(crate) mod tests {
         assert!(out.contains("  400│line 400"));
         assert!(!out.contains("line 401"));
         assert!(out.contains("of 1000"));
+    }
+
+    fn write_sized(d: &tempfile::TempDir, name: &str, bytes: usize) {
+        let line = "0123456789abcdef
+";
+        let mut text = line.repeat(bytes / line.len() + 1);
+        text.truncate(bytes);
+        std::fs::write(d.path().join(name), text).unwrap();
+    }
+
+    #[test]
+    fn read_file_refuses_large_file_without_range() {
+        let (d, sb) = project();
+        write_sized(&d, "src/big.txt", MAX_WHOLE_READ_BYTES + 1);
+        let err = read_file(&sb, "src/big.txt", None, None).unwrap_err();
+        assert!(matches!(err, ToolError::Invalid(_)), "{err:?}");
+        let msg = err.to_string();
+        for word in ["too large", "grep", "start_line"] {
+            assert!(msg.contains(word), "{msg}");
+        }
+    }
+
+    #[test]
+    fn read_file_large_file_with_range_is_read() {
+        let (d, sb) = project();
+        write_sized(&d, "src/big.txt", MAX_WHOLE_READ_BYTES + 1);
+        let out = read_file(&sb, "src/big.txt", Some(1), Some(3)).unwrap();
+        assert!(out.contains("    1│0123456789abcdef"));
+        assert!(out.contains("    3│"));
+        assert!(!out.contains("    4│"));
+    }
+
+    #[test]
+    fn read_file_at_threshold_is_read() {
+        let (d, sb) = project();
+        write_sized(&d, "src/edge.txt", MAX_WHOLE_READ_BYTES);
+        assert!(read_file(&sb, "src/edge.txt", None, None).is_ok());
     }
 
     #[test]
