@@ -14,8 +14,26 @@ fn now() -> u64 {
 
 /// Write `<data>/tasks/<id>/state.json` the way llm-bridge stores it.
 fn write_state(data: &Path, id: &str, status: &str, report: Option<&str>, heartbeat_at: u64) {
-    let dir = data.join("tasks").join(id);
-    std::fs::create_dir_all(&dir).unwrap();
+    write_state_in(
+        &data.join("tasks").join(id),
+        data,
+        id,
+        status,
+        report,
+        heartbeat_at,
+    );
+}
+
+/// Same, into an explicit task folder (the project's `.llm-bridge/tasks/<id>`).
+fn write_state_in(
+    dir: &Path,
+    data: &Path,
+    id: &str,
+    status: &str,
+    report: Option<&str>,
+    heartbeat_at: u64,
+) {
+    std::fs::create_dir_all(dir).unwrap();
     let state = serde_json::json!({
         "id": id, "project_root": data, "task": "x", "status": status,
         "report": report, "pid": 1, "created_at": 0, "heartbeat_at": heartbeat_at
@@ -32,6 +50,7 @@ fn wait_cmd(data: &Path, args: &[&str]) -> Command {
         .env("LLM_BRIDGE_DATA_DIR", data)
         .env("LLM_BRIDGE_WAIT_POLL_MS", "50")
         .env("LLM_BRIDGE_WAIT_CONFIRM_MS", "0")
+        .current_dir(data)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -91,6 +110,8 @@ fn wait_unknown_id_exits_2() {
     assert!(stderr.contains("unknown task id"), "{stderr}");
     // A sandboxed agent (Antigravity) cannot see the data dir: say where we looked.
     assert!(stderr.contains("sandbox"), "{stderr}");
+    assert!(stderr.contains("Looked in"), "{stderr}");
+    assert!(stderr.contains("project directory"), "{stderr}");
     assert!(stderr.contains(&d.path().display().to_string()), "{stderr}");
     assert!(out.stdout.is_empty());
 }
@@ -123,4 +144,28 @@ fn wait_does_not_interrupt_when_heartbeat_resumes() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{REPORT}\n"));
+}
+
+/// The state lives in the project, so a sandboxed agent that cannot see the data dir
+/// can still wait: the command only needs to run somewhere inside the project.
+#[test]
+fn wait_finds_state_in_project_from_subdir() {
+    let data = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    let task_dir = proj.path().join(".llm-bridge/tasks/p1");
+    write_state_in(&task_dir, proj.path(), "p1", "success", Some(REPORT), now());
+    let sub = proj.path().join("web/src");
+    std::fs::create_dir_all(&sub).unwrap();
+    let out = wait_cmd(data.path(), &["p1"])
+        .current_dir(&sub)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{REPORT}
+"
+        )
+    );
 }

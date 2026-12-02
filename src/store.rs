@@ -1,4 +1,4 @@
-//! Task state, pre-write snapshots and revert, persisted under `<data_dir>/tasks/<id>/`.
+//! Task state, pre-write snapshots and revert, persisted under `<project>/.llm-bridge/tasks/<id>/`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::progress::Progress;
+use crate::sandbox::BRIDGE_DIR;
 
 pub type TaskId = String;
 
@@ -138,33 +139,106 @@ struct Manifest {
     entries: Vec<ManifestEntry>,
 }
 
+/// Where task data lives. New tasks go in `<project>/.llm-bridge/tasks/<id>/`; this
+/// finds a task by id alone through (in order) the folders above `search_from`, the
+/// global index `<data>/index/<id>`, and the pre-project layout `<data>/tasks/<id>/`.
 #[derive(Debug, Clone)]
 pub struct TaskStore {
-    dir: PathBuf,
+    /// `<data>/tasks`: where tasks were kept before they moved into projects.
+    legacy: PathBuf,
+    /// `<data>/index`: one file per task id holding its project root.
+    index: PathBuf,
+    /// Also look in `.llm-bridge/tasks/<id>` of this folder and every folder above it.
+    search_from: Option<PathBuf>,
 }
 
 impl TaskStore {
     pub fn new(data_dir: &Path) -> io::Result<Self> {
-        let dir = data_dir.join("tasks");
-        std::fs::create_dir_all(&dir)?;
-        Ok(TaskStore { dir })
+        let index = data_dir.join("index");
+        std::fs::create_dir_all(&index)?;
+        Ok(TaskStore {
+            legacy: data_dir.join("tasks"),
+            index,
+            search_from: None,
+        })
     }
 
-    fn task_dir(&self, id: &str) -> PathBuf {
-        self.dir.join(id)
+    /// Also search upward from `dir` (a sandboxed agent's working directory is inside
+    /// the project even when the global data folder is hidden from it).
+    pub fn with_search_from(mut self, dir: &Path) -> Self {
+        self.search_from = Some(dir.to_path_buf());
+        self
+    }
+
+    /// Every place `locate` looks for `id`, for error messages.
+    pub fn searched_places(&self, id: &str) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .search_from
+            .iter()
+            .flat_map(|d| d.ancestors())
+            .map(|d| project_task_dir(d, id))
+            .collect();
+        out.push(self.index.join(id));
+        out.push(self.legacy.join(id));
+        out
+    }
+
+    /// The existing folder of task `id`, if there is one.
+    fn locate(&self, id: &str) -> Option<PathBuf> {
+        if !is_safe_id(id) {
+            return None;
+        }
+        let from_cwd = self
+            .search_from
+            .iter()
+            .flat_map(|d| d.ancestors())
+            .map(|d| project_task_dir(d, id))
+            .find(|p| p.is_dir());
+        from_cwd
+            .or_else(|| {
+                let root = std::fs::read_to_string(self.index.join(id)).ok()?;
+                Some(project_task_dir(Path::new(root.trim()), id)).filter(|p| p.is_dir())
+            })
+            .or_else(|| Some(self.legacy.join(id)).filter(|p| p.is_dir()))
+    }
+
+    /// The folder of task `id`, created in `project_root` when it does not exist yet.
+    fn locate_or_create(&self, id: &str, project_root: &Path) -> io::Result<PathBuf> {
+        if let Some(dir) = self.locate(id) {
+            return Ok(dir);
+        }
+        if !is_safe_id(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid task id '{id}'"),
+            ));
+        }
+        let dir = project_task_dir(project_root, id);
+        std::fs::create_dir_all(&dir)?;
+        let ignore = project_root.join(BRIDGE_DIR).join(".gitignore");
+        if !ignore.exists() {
+            std::fs::write(
+                &ignore, "*
+",
+            )?;
+        }
+        std::fs::write(
+            self.index.join(id),
+            project_root.to_string_lossy().as_bytes(),
+        )?;
+        Ok(dir)
     }
 
     pub fn save(&self, s: &TaskState) -> io::Result<()> {
-        let dir = self.task_dir(&s.id);
-        std::fs::create_dir_all(&dir)?;
+        let dir = self.locate_or_create(&s.id, &s.project_root)?;
         write_json_atomic(&dir.join("state.json"), s)
     }
 
     pub fn load(&self, id: &str) -> io::Result<Option<TaskState>> {
-        if !is_safe_id(id) {
-            return Ok(None);
+        match self.locate(id) {
+            Some(dir) => read_json(&dir.join("state.json")),
+            None => Ok(None),
         }
-        read_json(&self.task_dir(id).join("state.json"))
     }
 
     /// Interrupt the task only if its file still holds what the caller judged dead;
@@ -191,7 +265,7 @@ Changes made so far are kept; use revert_task to undo them.",
     }
 
     pub fn recorder(&self, id: &str, project_root: &Path) -> io::Result<TaskRecorder> {
-        let task_dir = self.task_dir(id);
+        let task_dir = self.locate_or_create(id, project_root)?;
         std::fs::create_dir_all(task_dir.join("snapshots"))?;
         let manifest = read_json(&task_dir.join("manifest.json"))?.unwrap_or_default();
         Ok(TaskRecorder {
@@ -205,10 +279,9 @@ Changes made so far are kept; use revert_task to undo them.",
 
     pub fn revert(&self, id: &str, force: bool) -> io::Result<RevertReport> {
         let mut report = RevertReport::default();
-        if !is_safe_id(id) {
+        let Some(task_dir) = self.locate(id) else {
             return Ok(report);
-        }
-        let task_dir = self.task_dir(id);
+        };
         let Some(manifest) = read_json::<Manifest>(&task_dir.join("manifest.json"))? else {
             return Ok(report);
         };
@@ -236,6 +309,11 @@ Changes made so far are kept; use revert_task to undo them.",
         }
         Ok(report)
     }
+}
+
+/// `<root>/.llm-bridge/tasks/<id>`
+fn project_task_dir(root: &Path, id: &str) -> PathBuf {
+    root.join(BRIDGE_DIR).join("tasks").join(id)
 }
 
 /// Task ids are generated hex strings; anything else must not become a path.
@@ -376,8 +454,8 @@ mod tests {
 
     #[test]
     fn old_state_without_heartbeat_loads_and_is_stale() {
-        let (_d, p, store) = setup();
-        let dir = store.task_dir("old1");
+        let (d, p, store) = setup();
+        let dir = d.path().join("tasks/old1");
         std::fs::create_dir_all(&dir).unwrap();
         let json = serde_json::json!({
             "id": "old1", "project_root": p.path(), "task": "x",
@@ -388,6 +466,113 @@ mod tests {
         assert_eq!(s.heartbeat_at, 0);
         assert!(s.progress.is_none());
         assert!(is_stale(&s, now_secs()));
+    }
+
+    #[test]
+    fn new_task_lives_in_the_project() {
+        let (d, p, store) = setup();
+        store.save(&state("t1", p.path())).unwrap();
+        assert!(p.path().join(".llm-bridge/tasks/t1/state.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(p.path().join(".llm-bridge/.gitignore")).unwrap(),
+            "*
+"
+        );
+        assert!(!d.path().join("tasks").exists());
+    }
+
+    #[test]
+    fn gitignore_is_not_overwritten() {
+        let (_d, p, store) = setup();
+        std::fs::create_dir_all(p.path().join(".llm-bridge")).unwrap();
+        std::fs::write(
+            p.path().join(".llm-bridge/.gitignore"),
+            "custom
+",
+        )
+        .unwrap();
+        store.save(&state("t1", p.path())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.path().join(".llm-bridge/.gitignore")).unwrap(),
+            "custom
+"
+        );
+    }
+
+    #[test]
+    fn other_store_finds_task_through_the_index() {
+        let (d, p, a) = setup();
+        a.save(&state("t2", p.path())).unwrap();
+        let b = TaskStore::new(d.path()).unwrap();
+        assert_eq!(b.load("t2").unwrap().unwrap().id, "t2");
+    }
+
+    #[test]
+    fn legacy_global_task_is_found_and_updated_in_place() {
+        let (d, p, store) = setup();
+        let dir = d.path().join("tasks/leg1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "id": "leg1", "project_root": p.path(), "task": "x",
+            "status": "running", "report": null, "pid": 7, "created_at": 1
+        });
+        std::fs::write(dir.join("state.json"), json.to_string()).unwrap();
+        let s = store.load("leg1").unwrap().unwrap();
+        store.interrupt(s).unwrap();
+        let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(raw.contains("interrupted"), "{raw}");
+        assert!(!p.path().join(".llm-bridge").exists());
+    }
+
+    #[test]
+    fn search_from_finds_project_state_without_index() {
+        let (_d, p, a) = setup();
+        a.save(&state("t3", p.path())).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let sub = p.path().join("sub/dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let b = TaskStore::new(elsewhere.path())
+            .unwrap()
+            .with_search_from(&sub);
+        assert_eq!(b.load("t3").unwrap().unwrap().id, "t3");
+        let plain = TaskStore::new(elsewhere.path()).unwrap();
+        assert!(plain.load("t3").unwrap().is_none());
+    }
+
+    #[test]
+    fn searched_places_names_every_lookup() {
+        let (d, p, _s) = setup();
+        let sub = p.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let store = TaskStore::new(d.path()).unwrap().with_search_from(&sub);
+        let places: Vec<String> = store
+            .searched_places("zz")
+            .iter()
+            .map(|x| x.display().to_string())
+            .collect();
+        let text = places.join(
+            "
+",
+        );
+        assert!(text.contains(".llm-bridge"), "{text}");
+        assert!(text.contains("index"), "{text}");
+        assert!(text.contains("tasks"), "{text}");
+    }
+
+    #[test]
+    fn recorder_writes_into_the_project() {
+        let (_d, p, store) = setup();
+        store.save(&state("t4", p.path())).unwrap();
+        let f = p.path().join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let rec = store.recorder("t4", p.path()).unwrap();
+        rec.before_write(&f).unwrap();
+        assert!(
+            p.path()
+                .join(".llm-bridge/tasks/t4/manifest.json")
+                .is_file()
+        );
+        assert!(p.path().join(".llm-bridge/tasks/t4/snapshots/0").is_file());
     }
 
     #[test]

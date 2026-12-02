@@ -101,7 +101,8 @@ fn main() -> anyhow::Result<()> {
 
 fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
     let data_dir = config::data_dir();
-    let store = TaskStore::new(&data_dir)?;
+    // The task state is kept in the project, so look upward from where we run first.
+    let store = TaskStore::new(&data_dir)?.with_search_from(&std::env::current_dir()?);
     // Test hooks only: poll faster than 2s, confirm a dead task sooner than 20s.
     let poll_ms = std::env::var("LLM_BRIDGE_WAIT_POLL_MS")
         .ok()
@@ -128,10 +129,15 @@ fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
             std::process::exit(3);
         }
         Err(e) => {
+            let places: Vec<String> = store
+                .searched_places(task_id)
+                .iter()
+                .map(|p| format!("  {}", p.display()))
+                .collect();
             eprintln!(
-                "llm-bridge wait: {e}\nLooked in {}. If this runs inside an agent's sandbox \
-(e.g. Antigravity), that folder may be hidden from it: run the command outside the sandbox.",
-                data_dir.join("tasks").display()
+                "llm-bridge wait: {e}\nLooked in:\n{}\nRun this from the project directory (the task state lives in \
+<project>/.llm-bridge/). If it still cannot see these folders, an agent sandbox may be hiding them.",
+                places.join("\n")
             );
             std::process::exit(2);
         }
