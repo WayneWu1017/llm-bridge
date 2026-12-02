@@ -230,16 +230,18 @@ mod tests {
         let (d, sb) = project();
         std::fs::create_dir_all(d.path().join(".llm-bridge/tasks/x")).unwrap();
         std::fs::write(d.path().join(".llm-bridge/tasks/x/state.json"), "{}").unwrap();
-        for p in [
-            ".llm-bridge/tasks/x/state.json",
-            ".LLM-BRIDGE/tasks/x/state.json",
-        ] {
-            assert!(matches!(sb.resolve(p), Err(SandboxError::BridgeDir)), "{p}");
-        }
         assert!(matches!(
-            sb.resolve_new(".llm-bridge/new.txt"),
+            sb.resolve(".llm-bridge/tasks/x/state.json"),
             Err(SandboxError::BridgeDir)
         ));
+        // Any casing is refused (Windows folders are case-insensitive). `resolve_new` is
+        // used for the upper-case spelling: on Linux `resolve` would say "not found" first.
+        for p in [".llm-bridge/new.txt", ".LLM-BRIDGE/new.txt"] {
+            assert!(
+                matches!(sb.resolve_new(p), Err(SandboxError::BridgeDir)),
+                "{p}"
+            );
+        }
     }
 
     #[test]
