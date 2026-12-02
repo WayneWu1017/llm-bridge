@@ -150,6 +150,9 @@ struct ManifestEntry {
     existed: bool,
     snapshot: Option<String>,
     final_hash: Option<String>,
+    /// The file was changed by someone else between two runs of the task.
+    #[serde(default)]
+    outside_edit: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -360,8 +363,14 @@ Changes made so far are kept; use revert_task to undo them.",
         let mut manifest: Manifest =
             read_json(&task_dir.join("manifest.json"))?.unwrap_or_default();
         if manifest.finalized {
-            // A continued run starts again: until it finalizes, there is no baseline to
-            // detect later edits against.
+            // A continued run starts again: until it finalizes there is no baseline to
+            // detect later edits against. Remember what was changed in between, so
+            // revert keeps warning about those files.
+            for e in manifest.entries.iter_mut() {
+                if hash_file(&e.abs)? != e.final_hash {
+                    e.outside_edit = true;
+                }
+            }
             manifest.finalized = false;
             write_json_atomic(&task_dir.join("manifest.json"), &manifest)?;
         }
@@ -384,7 +393,8 @@ Changes made so far are kept; use revert_task to undo them.",
         };
         for e in &manifest.entries {
             // Without finalize (interrupted task) there is no baseline to detect conflicts.
-            if !force && manifest.finalized && hash_file(&e.abs)? != e.final_hash {
+            let changed_since = manifest.finalized && hash_file(&e.abs)? != e.final_hash;
+            if !force && (e.outside_edit || changed_since) {
                 report.skipped_conflicts.push(e.rel.clone());
                 continue;
             }
@@ -487,6 +497,7 @@ impl TaskRecorder {
             existed,
             snapshot,
             final_hash: None,
+            outside_edit: false,
         });
         inner.save_manifest()
     }
@@ -720,6 +731,35 @@ mod tests {
         // A fresh heartbeat is never dead.
         moved.heartbeat_at = now;
         assert!(!slow.dead(&moved, now));
+    }
+
+    /// Review fix #3: an edit made by someone else between two runs stays a revert conflict.
+    #[test]
+    fn outside_edit_between_runs_is_still_a_revert_conflict() {
+        let (_d, p, store) = setup();
+        let (hand, task) = (p.path().join("hand.txt"), p.path().join("task.txt"));
+        std::fs::write(&hand, "before").unwrap();
+        std::fs::write(&task, "before").unwrap();
+        let rec = store.recorder("t1", p.path()).unwrap();
+        rec.before_write(&hand).unwrap();
+        rec.before_write(&task).unwrap();
+        std::fs::write(&hand, "run 1").unwrap();
+        std::fs::write(&task, "run 1").unwrap();
+        rec.finalize().unwrap();
+        // The cloud agent fixes one file by hand before continuing.
+        std::fs::write(&hand, "hand fix").unwrap();
+        let rec2 = store.recorder("t1", p.path()).unwrap();
+        std::fs::write(&task, "run 2").unwrap();
+        rec2.finalize().unwrap();
+
+        let r = store.revert("t1", false).unwrap();
+        assert_eq!(r.skipped_conflicts, vec!["hand.txt".to_string()], "{r:?}");
+        assert_eq!(r.restored, vec!["task.txt".to_string()], "{r:?}");
+        assert_eq!(std::fs::read_to_string(&hand).unwrap(), "hand fix");
+        assert_eq!(std::fs::read_to_string(&task).unwrap(), "before");
+        let r = store.revert("t1", true).unwrap();
+        assert!(r.restored.contains(&"hand.txt".to_string()), "{r:?}");
+        assert_eq!(std::fs::read_to_string(&hand).unwrap(), "before");
     }
 
     #[test]
