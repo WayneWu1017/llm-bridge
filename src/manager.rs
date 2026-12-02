@@ -54,6 +54,12 @@ pub fn effective_reasoning(req: Option<&str>, config: &str) -> Option<String> {
         .or_else(|| (!config.is_empty()).then(|| config.to_string()))
 }
 
+/// The per-turn thinking cap to send: only with `low` / `medium` effort, never with
+/// `high`, `none` or no effort (measured: a cap on high effort lowers quality).
+pub fn effective_thinking_budget(effort: Option<&str>, config_budget: u32) -> Option<u32> {
+    (config_budget > 0 && matches!(effort, Some("low" | "medium"))).then_some(config_budget)
+}
+
 #[derive(Clone)]
 pub struct TaskManager {
     inner: Arc<Inner>,
@@ -185,6 +191,10 @@ impl TaskManager {
             },
         );
 
+        let reasoning_effort = effective_reasoning(
+            req.reasoning.as_deref(),
+            &self.inner.config.llm.reasoning_effort,
+        );
         let input = TaskInput {
             id: id.clone(),
             project_root: root.clone(),
@@ -192,10 +202,11 @@ impl TaskManager {
             files: req.files,
             verify,
             verify_env: resolve_env(&project),
-            reasoning_effort: effective_reasoning(
-                req.reasoning.as_deref(),
-                &self.inner.config.llm.reasoning_effort,
+            thinking_budget: effective_thinking_budget(
+                reasoning_effort.as_deref(),
+                self.inner.config.llm.thinking_budget,
             ),
+            reasoning_effort,
             max_tool_calls,
             timeout_secs,
         };
@@ -711,6 +722,16 @@ mod tests {
             ..l.clone()
         };
         assert_eq!(effective_limits(None, Some(120), &tiny), (40, 30));
+    }
+
+    #[test]
+    fn effective_thinking_budget_rules() {
+        assert_eq!(effective_thinking_budget(Some("low"), 4096), Some(4096));
+        assert_eq!(effective_thinking_budget(Some("medium"), 4096), Some(4096));
+        assert_eq!(effective_thinking_budget(Some("high"), 4096), None);
+        assert_eq!(effective_thinking_budget(Some("none"), 4096), None);
+        assert_eq!(effective_thinking_budget(None, 4096), None);
+        assert_eq!(effective_thinking_budget(Some("low"), 0), None);
     }
 
     #[test]

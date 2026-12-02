@@ -100,6 +100,8 @@ pub struct ScriptedBackend {
     pub requests: Mutex<Vec<Vec<ChatMessage>>>,
     /// Every request's `reasoning_effort`, in call order.
     pub efforts: Mutex<Vec<Option<String>>>,
+    /// Every request's `thinking_budget`, in call order.
+    pub budgets: Mutex<Vec<Option<u32>>>,
     /// Sleep before answering each call.
     pub delay: Duration,
     active: AtomicUsize,
@@ -136,6 +138,7 @@ impl ChatBackend for ScriptedBackend {
                 .lock()
                 .unwrap()
                 .push(req.reasoning_effort.map(String::from));
+            self.budgets.lock().unwrap().push(req.thinking_budget);
             progress(StreamPhase::Thinking);
             progress(StreamPhase::Writing);
             if !self.delay.is_zero() {

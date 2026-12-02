@@ -34,6 +34,8 @@ pub struct TaskInput {
     pub verify_env: Vec<(String, String)>,
     /// Sent as `reasoning_effort` with every model request.
     pub reasoning_effort: Option<String>,
+    /// Sent as `thinking_budget` with every model request (only with low/medium effort).
+    pub thinking_budget: Option<u32>,
     /// This task's limits (already clamped to the global ones).
     pub max_tool_calls: u32,
     pub timeout_secs: u64,
@@ -297,6 +299,7 @@ impl Run {
                 messages: &messages,
                 tools: &tools,
                 reasoning_effort: input.reasoning_effort.as_deref(),
+                thinking_budget: input.thinking_budget,
             };
             // A streaming turn never hits the idle timeout, so the task limit is enforced here.
             let deadline = tokio::time::Instant::from_std(started + budget);
@@ -596,6 +599,7 @@ mod tests {
             verify: verify.map(String::from),
             verify_env: Vec::new(),
             reasoning_effort: None,
+            thinking_budget: None,
             max_tool_calls: 40,
             timeout_secs: 60,
         }
@@ -933,6 +937,19 @@ mod tests {
             efforts.iter().all(|x| x.as_deref() == Some("low")),
             "{efforts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn task_thinking_budget_reaches_backend() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let mut inp = input(&e, None);
+        inp.reasoning_effort = Some("low".into());
+        inp.thinking_budget = Some(4096);
+        run_input(&e, &b, inp, limits()).await;
+        let budgets = b.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 3);
+        assert!(budgets.iter().all(|x| *x == Some(4096)), "{budgets:?}");
     }
 
     #[tokio::test]
