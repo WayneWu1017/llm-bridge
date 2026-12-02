@@ -43,6 +43,10 @@ enum Command {
         /// Also rewrite verify in an existing .llm-bridge.toml.
         #[arg(long)]
         force: bool,
+        /// Keep the repo clean: list every file init writes in .git/info/exclude and put the
+        /// delegation guidance in client-local places instead of CLAUDE.md / AGENTS.md.
+        #[arg(long)]
+        local: bool,
     },
     /// Remove everything `init` added to this project.
     Uninit {
@@ -51,6 +55,9 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Print the delegation guidance (the text `init` puts in CLAUDE.md / AGENTS.md). The
+    /// SessionStart hook that `init --local` adds for Claude Code runs this.
+    Guidance,
     /// Block until delegated task(s) end, then print the report(s). Run it as a background
     /// command so the agent is woken when it finishes, instead of polling await_task.
     /// Exit codes: 0 = all ended, 2 = an unknown task id, 3 = --timeout-secs passed first.
@@ -91,8 +98,15 @@ fn main() -> anyhow::Result<()> {
             target,
             verify,
             force,
-        }) => run_setup(true, path, target, verify, force),
-        Some(Command::Uninit { path, target }) => run_setup(false, path, target, None, false),
+            local,
+        }) => run_setup(true, path, target, verify, force, local),
+        Some(Command::Uninit { path, target }) => {
+            run_setup(false, path, target, None, false, false)
+        }
+        Some(Command::Guidance) => {
+            println!("{}", setup::markdown::guidance());
+            Ok(())
+        }
         Some(Command::Wait {
             task_ids,
             timeout_secs,
@@ -158,6 +172,7 @@ fn run_setup(
     target: Option<String>,
     verify: Option<String>,
     force: bool,
+    local: bool,
 ) -> anyhow::Result<()> {
     let targets = match target.as_deref() {
         Some(t) => setup::parse_targets(t).map_err(anyhow::Error::msg)?,
@@ -171,6 +186,7 @@ fn run_setup(
         targets,
         verify,
         force,
+        local,
     };
     let (result, verb) = if init {
         (setup::run_init(&opts), "init")

@@ -90,9 +90,63 @@ pub fn mcp_json_remove(existing: &str) -> Result<Option<String>, String> {
     Ok((!root.is_empty()).then(|| render(root)))
 }
 
-/// Enable the `.mcp.json` server and allow its tools without prompting.
-pub fn claude_settings_add(existing: Option<&str>) -> Result<String, String> {
+/// The SessionStart hook that puts the delegation guidance into Claude Code's context
+/// without touching CLAUDE.md. It is how `init --local` delivers the guidance.
+const GUIDANCE_COMMAND: &str = "llm-bridge guidance";
+
+fn is_guidance_hook(hook: &Value) -> bool {
+    hook["command"] == GUIDANCE_COMMAND
+}
+
+fn add_guidance_hook(root: &mut Map<String, Value>) -> Result<(), String> {
+    let groups = array_entry(object_entry(root, "hooks")?, "SessionStart")?;
+    let present = groups.iter().any(|g| {
+        g["hooks"]
+            .as_array()
+            .is_some_and(|hooks| hooks.iter().any(is_guidance_hook))
+    });
+    if !present {
+        groups.push(json!({"hooks": [{"type": "command", "command": GUIDANCE_COMMAND}]}));
+    }
+    Ok(())
+}
+
+/// Take our hook out; the user's own hooks stay, and so does anything of theirs we did not
+/// empty. Unexpected shapes are left alone.
+fn remove_guidance_hook(root: &mut Map<String, Value>) {
+    let Some(Value::Object(hooks)) = root.get_mut("hooks") else {
+        return;
+    };
+    let Some(Value::Array(groups)) = hooks.get_mut("SessionStart") else {
+        return;
+    };
+    let mut changed = false;
+    groups.retain_mut(|g| {
+        let Some(Value::Array(list)) = g.get_mut("hooks") else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|h| !is_guidance_hook(h));
+        changed |= list.len() != before;
+        !(list.is_empty() && list.len() != before)
+    });
+    if changed && groups.is_empty() {
+        hooks.shift_remove("SessionStart");
+    }
+    if changed && hooks.is_empty() {
+        root.shift_remove("hooks");
+    }
+}
+
+/// Enable the `.mcp.json` server and allow its tools without prompting. With `local`, also
+/// add the SessionStart hook that delivers the guidance; without it, take that hook out.
+pub fn claude_settings_add(existing: Option<&str>, local: bool) -> Result<String, String> {
     let mut root = parse_object(existing)?;
+    if local {
+        add_guidance_hook(&mut root)?;
+    } else {
+        remove_guidance_hook(&mut root);
+    }
     push_unique(array_entry(&mut root, "enabledMcpjsonServers")?, SERVER);
     let perms = object_entry(&mut root, "permissions")?;
     let allow = array_entry(perms, "allow")?;
@@ -103,6 +157,7 @@ pub fn claude_settings_add(existing: Option<&str>) -> Result<String, String> {
 
 pub fn claude_settings_remove(existing: &str) -> Result<Option<String>, String> {
     let mut root = parse_object(Some(existing))?;
+    remove_guidance_hook(&mut root);
     remove_from_array(&mut root, "enabledMcpjsonServers", SERVER);
     if let Some(Value::Object(perms)) = root.get_mut("permissions") {
         remove_from_array(perms, "allow", PERMISSION);
@@ -206,7 +261,7 @@ mod tests {
     #[test]
     fn settings_add_and_remove_roundtrip() {
         let orig = r#"{"permissions":{"allow":["Bash(ls)"]},"model":"x"}"#;
-        let added = claude_settings_add(Some(orig)).unwrap();
+        let added = claude_settings_add(Some(orig), false).unwrap();
         let v = parse(&added);
         assert_eq!(v["enabledMcpjsonServers"], json!(["llm-bridge"]));
         assert_eq!(
@@ -214,14 +269,14 @@ mod tests {
             json!(["Bash(ls)", "mcp__llm-bridge", "Bash(llm-bridge wait:*)"])
         );
         assert_eq!(v["model"], "x");
-        assert_eq!(claude_settings_add(Some(&added)).unwrap(), added);
+        assert_eq!(claude_settings_add(Some(&added), false).unwrap(), added);
         let removed = claude_settings_remove(&added).unwrap().unwrap();
         assert_eq!(parse(&removed), parse(orig));
     }
 
     #[test]
     fn settings_remove_only_ours_returns_none() {
-        let added = claude_settings_add(None).unwrap();
+        let added = claude_settings_add(None, false).unwrap();
         assert_eq!(claude_settings_remove(&added).unwrap(), None);
     }
 
@@ -236,8 +291,8 @@ mod tests {
 
     #[test]
     fn claude_settings_adds_wait_permission_once() {
-        let added = claude_settings_add(None).unwrap();
-        let again = claude_settings_add(Some(&added)).unwrap();
+        let added = claude_settings_add(None, false).unwrap();
+        let again = claude_settings_add(Some(&added), false).unwrap();
         let allow = parse(&again)["permissions"]["allow"].clone();
         assert_eq!(allow, json!(["mcp__llm-bridge", "Bash(llm-bridge wait:*)"]));
     }
@@ -245,8 +300,74 @@ mod tests {
     #[test]
     fn claude_settings_remove_drops_wait_permission() {
         let orig = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
-        let added = claude_settings_add(Some(orig)).unwrap();
+        let added = claude_settings_add(Some(orig), false).unwrap();
         let removed = claude_settings_remove(&added).unwrap().unwrap();
         assert_eq!(parse(&removed)["permissions"]["allow"], json!(["Bash(ls)"]));
+    }
+
+    #[test]
+    fn claude_settings_local_adds_session_start_hook() {
+        let v = parse(&claude_settings_add(None, true).unwrap());
+        assert_eq!(
+            v["hooks"]["SessionStart"][0]["hooks"][0],
+            json!({"type": "command", "command": "llm-bridge guidance"})
+        );
+        assert!(
+            v["permissions"]["allow"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("mcp__llm-bridge"))
+        );
+        let shared = parse(&claude_settings_add(None, false).unwrap());
+        assert!(shared.get("hooks").is_none());
+    }
+
+    #[test]
+    fn claude_settings_local_keeps_user_hooks() {
+        let orig = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}],"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"check"}]}]}}"#;
+        let added = claude_settings_add(Some(orig), true).unwrap();
+        let v = parse(&added);
+        let ours = v["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["hooks"][0]["command"] == "llm-bridge guidance")
+            .count();
+        assert_eq!(ours, 1);
+        assert_eq!(
+            v["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "echo hi"
+        );
+        assert_eq!(v["hooks"]["PreToolUse"], parse(orig)["hooks"]["PreToolUse"]);
+        assert_eq!(claude_settings_add(Some(&added), true).unwrap(), added);
+
+        let shared = claude_settings_add(Some(&added), false).unwrap();
+        assert_eq!(parse(&shared)["hooks"], parse(orig)["hooks"]);
+        let removed = claude_settings_remove(&added).unwrap().unwrap();
+        assert_eq!(parse(&removed)["hooks"], parse(orig)["hooks"]);
+    }
+
+    #[test]
+    fn claude_settings_remove_drops_empty_hooks() {
+        let added = claude_settings_add(None, true).unwrap();
+        assert_eq!(claude_settings_remove(&added).unwrap(), None);
+    }
+
+    #[test]
+    fn claude_settings_remove_keeps_a_group_that_has_other_hooks() {
+        let orig = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"llm-bridge guidance"},{"type":"command","command":"mine"}]}]}}"#;
+        let removed = claude_settings_remove(orig).unwrap().unwrap();
+        assert_eq!(
+            parse(&removed)["hooks"]["SessionStart"],
+            json!([{"hooks": [{"type": "command", "command": "mine"}]}])
+        );
+    }
+
+    #[test]
+    fn claude_settings_bad_hooks_type_is_error() {
+        let e = claude_settings_add(Some(r#"{"hooks":[]}"#), true).unwrap_err();
+        assert!(e.contains("hooks"), "{e}");
+        let e = claude_settings_add(Some(r#"{"hooks":{"SessionStart":{}}}"#), true).unwrap_err();
+        assert!(e.contains("SessionStart"), "{e}");
     }
 }

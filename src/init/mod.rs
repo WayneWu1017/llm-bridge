@@ -3,6 +3,7 @@
 pub mod detect;
 pub mod edit_json;
 pub mod edit_toml;
+pub mod exclude;
 pub mod markdown;
 
 use std::path::{Path, PathBuf};
@@ -46,6 +47,8 @@ pub struct InitOptions {
     pub targets: Vec<Target>,
     pub verify: Option<String>,
     pub force: bool,
+    /// Keep the repo clean: guidance goes to client-local places, nothing is added to tracked files.
+    pub local: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +97,7 @@ enum Kind {
     AgentsMd,
     AgPlugin,
     AgMcp,
+    AgRule,
     BridgeToml,
 }
 
@@ -107,22 +111,51 @@ impl Kind {
             Kind::AgentsMd => "AGENTS.md",
             Kind::AgPlugin => ".agents/plugins/llm-bridge/plugin.json",
             Kind::AgMcp => ".agents/plugins/llm-bridge/mcp_config.json",
+            Kind::AgRule => ".agents/rules/llm-bridge.md",
             Kind::BridgeToml => ".llm-bridge.toml",
         }
     }
 }
 
-fn kinds_for(targets: &[Target]) -> Vec<Kind> {
+/// Which form of the delegation guidance a run deals with. `Shared` writes it into
+/// CLAUDE.md / AGENTS.md; `Local` keeps every tracked file untouched (a SessionStart hook,
+/// `developer_instructions`, an Antigravity rule file). `Both` is "everything we might have
+/// written", used to clean up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Shared,
+    Local,
+    Both,
+}
+
+impl Mode {
+    fn of(local: bool) -> Mode {
+        if local { Mode::Local } else { Mode::Shared }
+    }
+}
+
+fn kinds_for(targets: &[Target], mode: Mode) -> Vec<Kind> {
+    let shared = mode != Mode::Local;
+    let local = mode != Mode::Shared;
     let mut kinds = Vec::new();
     for t in targets {
-        let add: &[Kind] = match t {
-            Target::Claude => &[Kind::McpJson, Kind::ClaudeSettings, Kind::ClaudeMd],
-            Target::Codex => &[Kind::CodexToml, Kind::AgentsMd],
-            Target::Antigravity => &[Kind::AgPlugin, Kind::AgMcp, Kind::AgentsMd],
+        let mut add: Vec<Kind> = match t {
+            Target::Claude => vec![Kind::McpJson, Kind::ClaudeSettings],
+            Target::Codex => vec![Kind::CodexToml],
+            Target::Antigravity => vec![Kind::AgPlugin, Kind::AgMcp],
         };
+        if shared {
+            match t {
+                Target::Claude => add.push(Kind::ClaudeMd),
+                Target::Codex | Target::Antigravity => add.push(Kind::AgentsMd),
+            }
+        }
+        if local && *t == Target::Antigravity {
+            add.push(Kind::AgRule);
+        }
         for k in add {
-            if !kinds.contains(k) {
-                kinds.push(*k);
+            if !kinds.contains(&k) {
+                kinds.push(k);
             }
         }
     }
@@ -131,7 +164,8 @@ fn kinds_for(targets: &[Target]) -> Vec<Kind> {
 }
 
 /// Directories `uninit` may remove, deepest first, and only when empty.
-const OWNED_DIRS: [&str; 5] = [
+const OWNED_DIRS: [&str; 6] = [
+    ".agents/rules",
     ".agents/plugins/llm-bridge",
     ".agents/plugins",
     ".agents",
@@ -179,21 +213,109 @@ fn read_existing(path: &Path, rel: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// Reported name of the exclude file (the real location can differ, see `exclude_path`).
+const EXCLUDE_REL: &str = ".git/info/exclude";
+
+struct ExcludePlan {
+    path: PathBuf,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+/// Work out the new `.git/info/exclude`. `strict` (local mode) makes a problem an error;
+/// otherwise the exclude file is simply left alone.
+fn plan_exclude(
+    root: &Path,
+    add: &[&str],
+    remove: &[&str],
+    strict: bool,
+) -> Result<Option<ExcludePlan>, String> {
+    let path = match exclude::exclude_path(root) {
+        Ok(p) => p,
+        Err(e) if strict => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if strict => return Err(format!("{}: {e}", path.display())),
+        Err(_) => return Ok(None),
+    };
+    let new = exclude::update(old.as_deref(), add, remove);
+    Ok(Some(ExcludePlan { path, old, new }))
+}
+
+fn apply_exclude(plan: ExcludePlan) -> Result<Action, String> {
+    let err = |e: std::io::Error| format!("{EXCLUDE_REL}: {e}");
+    if plan.new == plan.old {
+        return Ok(Action::Unchanged);
+    }
+    match plan.new {
+        Some(text) => {
+            write_atomic(&plan.path, &text).map_err(err)?;
+            Ok(if plan.old.is_some() {
+                Action::Updated
+            } else {
+                Action::Created
+            })
+        }
+        // Nothing of ours is left. Keep the file, empty: it may have been the user's, and
+        // git reads an empty exclude file like a missing one.
+        None => {
+            write_atomic(&plan.path, "").map_err(err)?;
+            Ok(Action::Updated)
+        }
+    }
+}
+
+fn rels(kinds: &[Kind]) -> Vec<&'static str> {
+    kinds.iter().map(|k| k.rel()).collect()
+}
+
 pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let verify = opts.verify.clone().or_else(|| detect::detect_verify(&root));
     let mut plan = Vec::new();
-    for (kind, path) in resolve_kinds(&root, kinds_for(&opts.targets))? {
+    let wanted = kinds_for(&opts.targets, Mode::of(opts.local));
+    let mut tracked_with_section: Vec<&str> = Vec::new();
+    // Everything either form could have written: what is not wanted this time is the
+    // other form's guidance, and it goes, so only one copy of the guidance is ever loaded.
+    for (kind, path) in resolve_kinds(&root, kinds_for(&opts.targets, Mode::Both))? {
         let rel = kind.rel();
         let old = read_existing(&path, rel)?;
         let o = old.as_deref();
+        if !wanted.contains(&kind) {
+            let Some(old_text) = o else { continue };
+            if section_needed_elsewhere(kind, &path, &root, &opts.targets) {
+                continue;
+            }
+            // Local mode never edits a tracked file, even to take our own section out of it.
+            if opts.local && old_text.contains(markdown::START) && exclude::is_tracked(&root, rel) {
+                tracked_with_section.push(rel);
+                continue;
+            }
+            let change = match remove_text(kind, old_text).map_err(|e| format!("{rel}: {e}"))? {
+                // Nothing of ours in there: not worth a line in the report.
+                Some(text) if text == old_text => continue,
+                Some(text) => Change::Write(text),
+                None => Change::Delete,
+            };
+            plan.push(Planned {
+                kind,
+                path,
+                old,
+                change,
+            });
+            continue;
+        }
         let new = match kind {
             Kind::McpJson => Some(edit_json::mcp_json_add(o)),
-            Kind::ClaudeSettings => Some(edit_json::claude_settings_add(o)),
+            Kind::ClaudeSettings => Some(edit_json::claude_settings_add(o, opts.local)),
             Kind::ClaudeMd | Kind::AgentsMd => Some(markdown::upsert_section(o)),
-            Kind::CodexToml => Some(edit_toml::codex_add(o)),
+            Kind::CodexToml => Some(edit_toml::codex_add(o, opts.local)),
             Kind::AgPlugin => Some(Ok(edit_json::antigravity_plugin_json())),
             Kind::AgMcp => Some(Ok(edit_json::antigravity_mcp_config())),
+            Kind::AgRule => Some(Ok(markdown::antigravity_rule())),
             Kind::BridgeToml => edit_toml::bridge_toml(o, verify.as_deref(), opts.force)
                 .map_err(|e| format!("{rel}: {e}"))?
                 .map(Ok),
@@ -210,7 +332,32 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         });
     }
 
+    let exclude_plan = if opts.local {
+        plan_exclude(&root, &rels(&wanted), &[], true)?
+    } else {
+        let all = rels(&kinds_for(&opts.targets, Mode::Both));
+        plan_exclude(&root, &[], &all, false)?
+    };
+
     let mut notes = Vec::new();
+    for rel in tracked_with_section {
+        notes.push(format!(
+            "{rel} is tracked and still has the llm-bridge section: left as it is, because --local never edits a tracked file. Remove the section yourself, or the guidance is loaded twice"
+        ));
+    }
+    if opts.local {
+        // `.git/info/exclude` cannot hide a file git already tracks.
+        for p in &plan {
+            let changed =
+                matches!(&p.change, Change::Write(t) if p.old.as_deref() != Some(t.as_str()));
+            if wanted.contains(&p.kind) && changed && exclude::is_tracked(&root, p.kind.rel()) {
+                notes.push(format!(
+                    "{} is already tracked by git: git status will show its changes (exclude cannot hide a tracked file)",
+                    p.kind.rel()
+                ));
+            }
+        }
+    }
     if !on_path("llm-bridge") {
         notes.push(
             "llm-bridge is not on PATH: run `cargo install --path <llm-bridge repo>` so clients can start it"
@@ -240,33 +387,46 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         );
     }
 
-    let files = apply(plan)?;
+    // The exclude list goes first: a file must never exist, even for a moment, without it.
+    let exclude_row = match exclude_plan {
+        Some(ep) => {
+            let action = apply_exclude(ep)?;
+            (opts.local || action != Action::Unchanged).then(|| FileResult {
+                rel: EXCLUDE_REL.to_string(),
+                action,
+            })
+        }
+        None => None,
+    };
+    let mut files = apply(plan)?;
+    files.extend(exclude_row);
+    if files
+        .iter()
+        .any(|f| f.rel == Kind::AgRule.rel() && f.action == Action::Removed)
+    {
+        // Switched away from the local form: do not leave the empty folder behind.
+        let _ = std::fs::remove_dir(root.join(".agents/rules"));
+    }
     Ok(Outcome { root, files, notes })
 }
 
 pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let mut plan = Vec::new();
-    let kinds: Vec<Kind> = kinds_for(&opts.targets)
+    let kinds: Vec<Kind> = kinds_for(&opts.targets, Mode::Both)
         .into_iter()
         .filter(|k| !still_needed(*k, &root, &opts.targets))
         .collect();
+    let removing = rels(&kinds);
     for (kind, path) in resolve_kinds(&root, kinds)? {
         let rel = kind.rel();
         let Some(old) = read_existing(&path, rel)? else {
             continue;
         };
-        let after = match kind {
-            Kind::McpJson => edit_json::mcp_json_remove(&old),
-            Kind::ClaudeSettings => edit_json::claude_settings_remove(&old),
-            Kind::ClaudeMd | Kind::AgentsMd => markdown::remove_section(&old),
-            Kind::CodexToml => edit_toml::codex_remove(&old),
-            Kind::AgPlugin | Kind::AgMcp => Ok(None),
-            // Delete only a file init generated; a hand-written one is the user's.
-            Kind::BridgeToml if edit_toml::bridge_toml_is_generated(&old) => Ok(None),
-            Kind::BridgeToml => Ok(Some(old.clone())),
+        if section_needed_elsewhere(kind, &path, &root, &opts.targets) {
+            continue;
         }
-        .map_err(|e| format!("{rel}: {e}"))?;
+        let after = remove_text(kind, &old).map_err(|e| format!("{rel}: {e}"))?;
         let change = match after {
             Some(text) => Change::Write(text),
             None => Change::Delete,
@@ -278,7 +438,16 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
             change,
         });
     }
-    let files = apply(plan)?;
+    let mut files = apply(plan)?;
+    if let Some(ep) = plan_exclude(&root, &[], &removing, false)? {
+        let action = apply_exclude(ep)?;
+        if action != Action::Unchanged {
+            files.push(FileResult {
+                rel: EXCLUDE_REL.to_string(),
+                action,
+            });
+        }
+    }
     for dir in OWNED_DIRS {
         // remove_dir only succeeds on an empty directory.
         let _ = std::fs::remove_dir(root.join(dir));
@@ -292,6 +461,33 @@ delete it yourself when you no longer need it"
         );
     }
     Ok(Outcome { root, files, notes })
+}
+
+/// What `kind`'s file holds once init's part is taken out; `None` = nothing is left, delete it.
+fn remove_text(kind: Kind, old: &str) -> Result<Option<String>, String> {
+    match kind {
+        Kind::McpJson => edit_json::mcp_json_remove(old),
+        Kind::ClaudeSettings => edit_json::claude_settings_remove(old),
+        Kind::ClaudeMd | Kind::AgentsMd => markdown::remove_section(old),
+        Kind::CodexToml => edit_toml::codex_remove(old),
+        Kind::AgPlugin | Kind::AgMcp | Kind::AgRule => Ok(None),
+        // Delete only a file init generated; a hand-written one is the user's.
+        Kind::BridgeToml if edit_toml::bridge_toml_is_generated(old) => Ok(None),
+        Kind::BridgeToml => Ok(Some(old.to_string())),
+    }
+}
+
+/// `still_needed`, also when CLAUDE.md is a symlink to AGENTS.md: the section in it is then
+/// the one Codex and Antigravity read.
+fn section_needed_elsewhere(kind: Kind, path: &Path, root: &Path, removing: &[Target]) -> bool {
+    if still_needed(kind, root, removing) {
+        return true;
+    }
+    kind == Kind::ClaudeMd
+        && crate::sandbox::Sandbox::new(root)
+            .and_then(|sb| sb.resolve_new(Kind::AgentsMd.rel()))
+            .is_ok_and(|agents| agents == path)
+        && still_needed(Kind::AgentsMd, root, removing)
 }
 
 /// Shared files stay while a target that is not being removed still uses them.
@@ -431,6 +627,14 @@ mod tests {
             targets: ALL_TARGETS.to_vec(),
             verify: None,
             force: false,
+            local: false,
+        }
+    }
+
+    fn local_opts(path: &Path) -> InitOptions {
+        InitOptions {
+            local: true,
+            ..opts(path)
         }
     }
 
@@ -728,5 +932,343 @@ mod tests {
             vec![Target::Antigravity]
         );
         assert!(parse_targets("x").is_err());
+    }
+
+    fn read(root: &Path, rel: &str) -> String {
+        std::fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    const LOCAL_FILES: [&str; 7] = [
+        ".mcp.json",
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".agents/plugins/llm-bridge/plugin.json",
+        ".agents/plugins/llm-bridge/mcp_config.json",
+        ".agents/rules/llm-bridge.md",
+        ".llm-bridge.toml",
+    ];
+
+    #[test]
+    fn local_init_leaves_tracked_candidates_alone() {
+        let d = repo();
+        let p = d.path();
+        std::fs::write(p.join("CLAUDE.md"), "# Mine\n").unwrap();
+        std::fs::write(p.join("AGENTS.md"), "# Agents\n").unwrap();
+        let o = run_init(&local_opts(p)).unwrap();
+        assert_eq!(read(p, "CLAUDE.md"), "# Mine\n");
+        assert_eq!(read(p, "AGENTS.md"), "# Agents\n");
+        assert!(!p.join("CLAUDE.local.md").exists());
+        assert!(read(p, ".claude/settings.local.json").contains("llm-bridge guidance"));
+        assert!(read(p, ".codex/config.toml").contains("developer_instructions"));
+        assert!(read(p, ".agents/rules/llm-bridge.md").starts_with("---\ntrigger: always_on\n"));
+        for f in LOCAL_FILES {
+            assert_eq!(action_of(&o, f), Some(Action::Created), "{f}");
+        }
+        assert_eq!(action_of(&o, "CLAUDE.md"), None);
+        assert_eq!(action_of(&o, "AGENTS.md"), None);
+    }
+
+    #[test]
+    fn local_init_twice_all_unchanged() {
+        let d = repo();
+        run_init(&local_opts(d.path())).unwrap();
+        let o = run_init(&local_opts(d.path())).unwrap();
+        for f in &o.files {
+            assert_eq!(f.action, Action::Unchanged, "{}", f.rel);
+        }
+        // The files plus the exclude row, which local mode always reports.
+        assert_eq!(o.files.len(), LOCAL_FILES.len() + 1);
+    }
+
+    #[test]
+    fn local_then_uninit_restores_tree() {
+        let d = repo();
+        let p = d.path();
+        let settings = serde_json::json!({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "check"}]}
+        ]}});
+        std::fs::create_dir(p.join(".claude")).unwrap();
+        std::fs::write(
+            p.join(".claude/settings.local.json"),
+            format!("{}\n", serde_json::to_string_pretty(&settings).unwrap()),
+        )
+        .unwrap();
+        std::fs::create_dir(p.join(".codex")).unwrap();
+        std::fs::write(
+            p.join(".codex/config.toml"),
+            "developer_instructions = \"mine\"\n\n[mcp_servers.other]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("CLAUDE.md"), "# Rules\r\nbe nice\r\n").unwrap();
+        let before = snapshot(p);
+        run_init(&local_opts(p)).unwrap();
+        assert_ne!(snapshot(p), before);
+        run_uninit(&opts(p)).unwrap();
+        assert_eq!(snapshot(p), before);
+    }
+
+    #[test]
+    fn local_init_then_uninit_on_fresh_repo_leaves_nothing() {
+        let d = repo();
+        run_init(&local_opts(d.path())).unwrap();
+        run_uninit(&opts(d.path())).unwrap();
+        assert!(
+            snapshot(d.path()).is_empty(),
+            "{:?}",
+            snapshot(d.path()).keys()
+        );
+    }
+
+    #[test]
+    fn switch_shared_local_shared_has_no_leftovers() {
+        let d = repo();
+        let p = d.path();
+        run_init(&opts(p)).unwrap();
+        assert!(p.join("CLAUDE.md").is_file() && p.join("AGENTS.md").is_file());
+
+        let o = run_init(&local_opts(p)).unwrap();
+        assert!(!p.join("CLAUDE.md").exists(), "only our section was in it");
+        assert!(!p.join("AGENTS.md").exists());
+        assert_eq!(action_of(&o, "CLAUDE.md"), Some(Action::Removed));
+        assert!(p.join(".agents/rules/llm-bridge.md").is_file());
+        assert!(read(p, ".claude/settings.local.json").contains("llm-bridge guidance"));
+        assert!(read(p, ".codex/config.toml").contains("developer_instructions"));
+
+        run_init(&opts(p)).unwrap();
+        assert!(!p.join(".agents/rules/llm-bridge.md").exists());
+        assert!(!p.join(".agents/rules").exists());
+        assert!(!read(p, ".claude/settings.local.json").contains("llm-bridge guidance"));
+        assert!(!read(p, ".codex/config.toml").contains("developer_instructions"));
+        for f in ["CLAUDE.md", "AGENTS.md"] {
+            assert_eq!(read(p, f).matches(markdown::START).count(), 1, "{f}");
+        }
+    }
+
+    #[test]
+    fn switching_to_local_keeps_the_users_text_in_agents_md() {
+        let d = repo();
+        let p = d.path();
+        std::fs::write(p.join("AGENTS.md"), "# Mine\n").unwrap();
+        run_init(&opts(p)).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+        run_init(&local_opts(p)).unwrap();
+        assert_eq!(read(p, "AGENTS.md"), "# Mine\n");
+    }
+
+    #[test]
+    fn local_init_for_one_target_keeps_agents_md_another_target_uses() {
+        let d = repo();
+        let p = d.path();
+        run_init(&opts(p)).unwrap();
+        let mut o = local_opts(p);
+        o.targets = vec![Target::Codex];
+        run_init(&o).unwrap();
+        // Antigravity is still set up the shared way and reads AGENTS.md.
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// A real repository, or `None` (test skipped) when git is not installed.
+    fn real_repo() -> Option<tempfile::TempDir> {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .ok()?;
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        Some(d)
+    }
+
+    fn exclude_text(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".git/info/exclude")).unwrap_or_default()
+    }
+
+    #[test]
+    fn local_init_git_status_is_clean() {
+        let Some(d) = real_repo() else { return };
+        let p = d.path();
+        std::fs::write(p.join("CLAUDE.md"), "# Mine\n").unwrap();
+        std::fs::write(p.join("AGENTS.md"), "# Agents\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "base"]);
+        run_init(&local_opts(p)).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        run_uninit(&opts(p)).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert!(!exclude_text(p).contains("llm-bridge"));
+    }
+
+    #[test]
+    fn local_init_records_exclude_row() {
+        let d = repo();
+        let o = run_init(&local_opts(d.path())).unwrap();
+        assert_eq!(action_of(&o, ".git/info/exclude"), Some(Action::Created));
+        let text = exclude_text(d.path());
+        for f in LOCAL_FILES {
+            assert!(text.contains(&format!("/{f}\n")), "{f}: {text}");
+        }
+        assert!(
+            !text.contains("CLAUDE.md") && !text.contains("AGENTS.md"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn shared_init_has_no_exclude_row() {
+        let d = repo();
+        let o = run_init(&opts(d.path())).unwrap();
+        assert_eq!(action_of(&o, ".git/info/exclude"), None);
+        assert!(!d.path().join(".git/info/exclude").exists());
+    }
+
+    #[test]
+    fn uninit_removes_exclude_block_and_restores_user_lines() {
+        let d = repo();
+        let p = d.path();
+        std::fs::create_dir_all(p.join(".git/info")).unwrap();
+        std::fs::write(p.join(".git/info/exclude"), "*.log\nmine").unwrap();
+        run_init(&local_opts(p)).unwrap();
+        assert!(exclude_text(p).starts_with("*.log\nmine"));
+        let o = run_uninit(&opts(p)).unwrap();
+        assert_eq!(exclude_text(p), "*.log\nmine");
+        assert_eq!(action_of(&o, ".git/info/exclude"), Some(Action::Updated));
+    }
+
+    #[test]
+    fn partial_uninit_keeps_other_targets_entries() {
+        let d = repo();
+        let p = d.path();
+        run_init(&local_opts(p)).unwrap();
+        let mut o = opts(p);
+        o.targets = vec![Target::Codex];
+        run_uninit(&o).unwrap();
+        let text = exclude_text(p);
+        assert!(text.contains("/.mcp.json\n"), "{text}");
+        assert!(text.contains("/.llm-bridge.toml\n"), "{text}");
+        assert!(!text.contains("/.codex/config.toml"), "{text}");
+    }
+
+    #[test]
+    fn shared_init_after_local_drops_exclude_entries() {
+        let d = repo();
+        let p = d.path();
+        run_init(&local_opts(p)).unwrap();
+        run_init(&opts(p)).unwrap();
+        assert!(
+            !exclude_text(p).contains("llm-bridge"),
+            "{}",
+            exclude_text(p)
+        );
+    }
+
+    #[test]
+    fn tracked_mcp_json_warns_but_is_still_written() {
+        let Some(d) = real_repo() else { return };
+        let p = d.path();
+        std::fs::write(p.join(".mcp.json"), "{\"mcpServers\":{}}\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "base"]);
+        let o = run_init(&local_opts(p)).unwrap();
+        let notes = o.notes.join("\n");
+        assert!(notes.contains(".mcp.json is already tracked"), "{notes}");
+        assert!(
+            !notes.contains(".llm-bridge.toml is already tracked"),
+            "{notes}"
+        );
+        assert!(read(p, ".mcp.json").contains("llm-bridge"));
+    }
+
+    #[test]
+    fn exclude_goes_to_the_real_git_dir_when_dot_git_is_a_file() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outer.path().join("real.git")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: ../real.git\n").unwrap();
+        run_init(&local_opts(&root)).unwrap();
+        let text = std::fs::read_to_string(outer.path().join("real.git/info/exclude")).unwrap();
+        assert!(text.contains("/.mcp.json\n"), "{text}");
+        assert!(root.join(".git").is_file());
+    }
+
+    #[test]
+    fn local_init_never_edits_a_tracked_shared_section() {
+        let Some(d) = real_repo() else { return };
+        let p = d.path();
+        std::fs::write(p.join("CLAUDE.md"), "# Mine\n").unwrap();
+        run_init(&opts(p)).unwrap(); // the shared form, then committed by the team
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "shared init"]);
+        let (claude, agents) = (read(p, "CLAUDE.md"), read(p, "AGENTS.md"));
+        let o = run_init(&local_opts(p)).unwrap();
+        assert_eq!(read(p, "CLAUDE.md"), claude);
+        assert_eq!(read(p, "AGENTS.md"), agents);
+        assert_eq!(action_of(&o, "CLAUDE.md"), None);
+        assert_eq!(action_of(&o, "AGENTS.md"), None);
+        let status = git(p, &["status", "--porcelain"]);
+        assert!(
+            !status.contains("CLAUDE.md") && !status.contains("AGENTS.md"),
+            "{status}"
+        );
+        let notes = o.notes.join("\n");
+        assert!(notes.contains("CLAUDE.md is tracked"), "{notes}");
+        assert!(notes.contains("AGENTS.md is tracked"), "{notes}");
+    }
+
+    #[test]
+    fn uninit_keeps_a_preexisting_empty_exclude_file() {
+        let d = repo();
+        let p = d.path();
+        std::fs::create_dir_all(p.join(".git/info")).unwrap();
+        std::fs::write(p.join(".git/info/exclude"), "").unwrap();
+        run_init(&local_opts(p)).unwrap();
+        run_uninit(&opts(p)).unwrap();
+        assert!(p.join(".git/info/exclude").is_file());
+        assert_eq!(exclude_text(p), "");
+    }
+
+    #[test]
+    fn exclude_is_written_before_the_project_files() {
+        let d = repo();
+        let p = d.path();
+        // A folder where the temp file of the exclude write goes: that write fails.
+        std::fs::create_dir_all(p.join(".git/info/exclude.llm-bridge-tmp")).unwrap();
+        let err = run_init(&local_opts(p)).unwrap_err();
+        assert!(err.contains("exclude"), "{err}");
+        assert!(
+            !p.join(".mcp.json").exists(),
+            "files appeared without being excluded"
+        );
+    }
+
+    #[test]
+    fn symlinked_claude_md_does_not_lose_the_section_codex_reads() {
+        let d = repo();
+        let p = d.path();
+        std::fs::write(p.join("AGENTS.md"), "# Rules\n").unwrap();
+        if !try_symlink(&p.join("AGENTS.md"), &p.join("CLAUDE.md")) {
+            return;
+        }
+        run_init(&opts(p)).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+        // Claude goes local, Codex and Antigravity stay shared: AGENTS.md is still theirs.
+        let mut o = local_opts(p);
+        o.targets = vec![Target::Claude];
+        run_init(&o).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+        let mut u = opts(p);
+        u.targets = vec![Target::Claude];
+        run_uninit(&u).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
     }
 }
