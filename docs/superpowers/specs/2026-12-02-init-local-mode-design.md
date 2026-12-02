@@ -27,6 +27,9 @@
 
 - **exclude：** 把上表會建立或修改的路徑，用 `# llm-bridge:start` / `# llm-bridge:end` 包成一個區塊寫進 `.git/info/exclude`（只在本機有效，不碰共用的 `.gitignore`）。`uninit` 移除這個區塊；區塊外的內容不動。exclude 檔的位置要能處理 worktree 和 `.git` 是檔案的情況（用 `git rev-parse --git-path info/exclude` 或等價做法）。
 - **已被追蹤的檔案：** exclude 對已追蹤的檔案沒用。如果 `.mcp.json`、`.codex/config.toml`、`.llm-bridge.toml` 已經被追蹤，照常寫入，但在輸出裡警告「這個檔案已被追蹤，`git status` 會看到改動」。local 模式不會碰 `CLAUDE.md` / `AGENTS.md`，所以它們不受影響。
+- **已追蹤的 `CLAUDE.md` / `AGENTS.md` 裡有一般模式留下的段落：** `--local` 不動它們（反目標優先於「移走另一種形式」），只在輸出裡提醒「這個檔案已被追蹤、段落還在，說明會載入兩次，請自己移除」。沒被追蹤的檔案照常切換。（最終審查發現的缺口。）
+- **Codex 的 `developer_instructions` 寫成單行字串**（換行用 `
+` 跳脫），這樣 CRLF 的 `config.toml` 不會被改寫換行而每次都變。
 - **hook 的識別：** 我們加的 hook 項目，`command` 就是 `llm-bridge guidance`。`init` 只增刪這一項，使用者自己的其他 hook 和設定保留；`SessionStart` 在 resume / clear / compact 也會觸發，所以說明會在每次這些時刻重新注入，這是預期行為。
 - **新子命令 `llm-bridge guidance`：** 把 `markdown::guidance()` 印到 stdout，沒有其他輸出，結束碼 0。
 - **模式切換：** 每次 `init` 只留下一種形式的說明。從一般模式改跑 `--local`（或反過來）時，先移除另一種形式的說明（`CLAUDE.md` / `AGENTS.md` 的段落，或 SessionStart hook、`developer_instructions`、`.agents/rules/llm-bridge.md`），避免同一份說明被載入兩次。

@@ -104,7 +104,7 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
   | Codex | `.codex/config.toml` 的 `developer_instructions`（既有內容保留，我們的段落用同一組標記包住） |
   | Antigravity | `.agents/rules/llm-bridge.md`（`trigger: always_on`，整份檔案由 init 擁有） |
 
-  已經被 git 追蹤的檔案（例如專案原本就有 `.mcp.json`）exclude 擋不住，init 會警告但照常寫入。`init` 在 `--local` 和一般模式之間切換時，會自動移走另一種形式的說明，不會載入兩份；`uninit` 不需要旗標，兩種形式都清（包含 exclude 區塊）。Claude Code 的 hook 要 `llm-bridge` 在 PATH 上。
+  已經被 git 追蹤的檔案（例如專案原本就有 `.mcp.json`）exclude 擋不住，init 會警告但照常寫入。`init` 在 `--local` 和一般模式之間切換時，會自動移走另一種形式的說明，不會載入兩份；`uninit` 不需要旗標，兩種形式都清（包含 exclude 區塊）。Claude Code 的 hook 要 `llm-bridge` 在 PATH 上。如果一般模式留下的說明已經被 commit 進 `CLAUDE.md` / `AGENTS.md`，`--local` 不會去改這些已追蹤的檔案，只會提醒你自己移除那段，否則說明會載入兩次。Codex 的專案設定會蓋過全域設定，所以如果你在 `~/.codex/config.toml` 設了自己的 `developer_instructions`，在 local 模式的專案裡它可能被專案的值取代（這點沒有實測）。
 - **主動委派：** 說明段落會告訴雲端 agent，把明確、局部的實作工作主動交給 `delegate_task`，設計和審查留給自己做。段落用 `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->` 包住，重跑 `init` 只會更新這一段。
 - **不破壞既有內容：** 既有設定裡的其他 server、TOML 註解、說明檔原本的文字都會保留。任何一個檔案解析失敗，就整個中止，一個檔案都不寫。`uninit` 後專案會回到 init 前的狀態，只有一個例外：JSON 檔如果原本不是 2 格縮排，會被重新排版。
 - **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。

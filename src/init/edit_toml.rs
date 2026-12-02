@@ -40,7 +40,7 @@ pub fn codex_add(existing: Option<&str>, local: bool) -> Result<String, String> 
     if local {
         let current = developer_instructions(&doc)?;
         let text = markdown::upsert_section(current.as_deref())?;
-        doc.insert("developer_instructions", value(text));
+        set_developer_instructions(&mut doc, &text)?;
     } else {
         strip_guidance(&mut doc)?;
     }
@@ -58,6 +58,20 @@ fn developer_instructions(doc: &DocumentMut) -> Result<Option<String>, String> {
     }
 }
 
+/// Store the text as a single-line basic string (line breaks written as `\n`). A multi-line
+/// string would sit inside the file's own line endings, and `keep_eol` would rewrite it.
+fn set_developer_instructions(doc: &mut DocumentMut, text: &str) -> Result<(), String> {
+    // JSON string escapes are valid TOML ones; DEL is the one character TOML refuses raw.
+    let escaped = serde_json::to_string(text)
+        .map_err(|e| e.to_string())?
+        .replace('\u{7f}', "\\u007f");
+    let parsed: DocumentMut = format!("v = {escaped}\n")
+        .parse()
+        .map_err(|e| format!("developer_instructions: {e}"))?;
+    doc.insert("developer_instructions", parsed["v"].clone());
+    Ok(())
+}
+
 /// Take our section out of `developer_instructions`; the key goes when nothing is left.
 fn strip_guidance(doc: &mut DocumentMut) -> Result<(), String> {
     let Some(current) = developer_instructions(doc)? else {
@@ -67,9 +81,7 @@ fn strip_guidance(doc: &mut DocumentMut) -> Result<(), String> {
         return Ok(());
     }
     match markdown::remove_section(&current)? {
-        Some(rest) => {
-            doc.insert("developer_instructions", value(rest));
-        }
+        Some(rest) => set_developer_instructions(doc, &rest)?,
         None => {
             doc.remove("developer_instructions");
         }
@@ -381,5 +393,18 @@ mod tests {
     fn codex_local_rejects_non_string_developer_instructions() {
         let e = codex_add(Some("developer_instructions = 3\n"), true).unwrap_err();
         assert!(e.contains("developer_instructions"), "{e}");
+    }
+
+    #[test]
+    fn codex_crlf_local_is_stable_and_has_no_stray_cr() {
+        let orig = "# c\r\nmodel = \"x\"\r\n";
+        let once = codex_add(Some(orig), true).unwrap();
+        assert_eq!(codex_add(Some(&once), true).unwrap(), once);
+        // Every line break in the file is CRLF, so none sits inside the guidance string.
+        assert_eq!(once.matches('\n').count(), once.matches("\r\n").count());
+        let doc: DocumentMut = once.parse().unwrap();
+        let text = get(&doc, &["developer_instructions"]).as_str().unwrap();
+        assert!(!text.contains('\r'), "{text:?}");
+        assert_eq!(codex_remove(&once).unwrap().as_deref(), Some(orig));
     }
 }

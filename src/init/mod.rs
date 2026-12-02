@@ -275,6 +275,7 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     let verify = opts.verify.clone().or_else(|| detect::detect_verify(&root));
     let mut plan = Vec::new();
     let wanted = kinds_for(&opts.targets, Mode::of(opts.local));
+    let mut tracked_with_section: Vec<&str> = Vec::new();
     // Everything either form could have written: what is not wanted this time is the
     // other form's guidance, and it goes, so only one copy of the guidance is ever loaded.
     for (kind, path) in resolve_kinds(&root, kinds_for(&opts.targets, Mode::Both))? {
@@ -284,6 +285,11 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         if !wanted.contains(&kind) {
             let Some(old_text) = o else { continue };
             if still_needed(kind, &root, &opts.targets) {
+                continue;
+            }
+            // Local mode never edits a tracked file, even to take our own section out of it.
+            if opts.local && old_text.contains(markdown::START) && exclude::is_tracked(&root, rel) {
+                tracked_with_section.push(rel);
                 continue;
             }
             let change = match remove_text(kind, old_text).map_err(|e| format!("{rel}: {e}"))? {
@@ -332,6 +338,11 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     };
 
     let mut notes = Vec::new();
+    for rel in tracked_with_section {
+        notes.push(format!(
+            "{rel} is tracked and still has the llm-bridge section: left as it is, because --local never edits a tracked file. Remove the section yourself, or the guidance is loaded twice"
+        ));
+    }
     if opts.local {
         // `.git/info/exclude` cannot hide a file git already tracks.
         for p in &plan {
@@ -1167,5 +1178,29 @@ mod tests {
         let text = std::fs::read_to_string(outer.path().join("real.git/info/exclude")).unwrap();
         assert!(text.contains("/.mcp.json\n"), "{text}");
         assert!(root.join(".git").is_file());
+    }
+
+    #[test]
+    fn local_init_never_edits_a_tracked_shared_section() {
+        let Some(d) = real_repo() else { return };
+        let p = d.path();
+        std::fs::write(p.join("CLAUDE.md"), "# Mine\n").unwrap();
+        run_init(&opts(p)).unwrap(); // the shared form, then committed by the team
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "shared init"]);
+        let (claude, agents) = (read(p, "CLAUDE.md"), read(p, "AGENTS.md"));
+        let o = run_init(&local_opts(p)).unwrap();
+        assert_eq!(read(p, "CLAUDE.md"), claude);
+        assert_eq!(read(p, "AGENTS.md"), agents);
+        assert_eq!(action_of(&o, "CLAUDE.md"), None);
+        assert_eq!(action_of(&o, "AGENTS.md"), None);
+        let status = git(p, &["status", "--porcelain"]);
+        assert!(
+            !status.contains("CLAUDE.md") && !status.contains("AGENTS.md"),
+            "{status}"
+        );
+        let notes = o.notes.join("\n");
+        assert!(notes.contains("CLAUDE.md is tracked"), "{notes}");
+        assert!(notes.contains("AGENTS.md is tracked"), "{notes}");
     }
 }
