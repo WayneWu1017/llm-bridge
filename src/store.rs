@@ -173,11 +173,11 @@ pub struct TaskStore {
 
 impl TaskStore {
     pub fn new(data_dir: &Path) -> io::Result<Self> {
-        let index = data_dir.join("index");
-        std::fs::create_dir_all(&index)?;
+        // Nothing is created here: a sandboxed `wait` may be unable to create (or even
+        // see) the data folder, and it only reads. The index folder appears on first write.
         Ok(TaskStore {
             legacy: data_dir.join("tasks"),
-            index,
+            index: data_dir.join("index"),
             search_from: None,
         })
     }
@@ -238,6 +238,7 @@ impl TaskStore {
         if !ignore.exists() {
             std::fs::write(&ignore, "*\n")?;
         }
+        std::fs::create_dir_all(&self.index)?;
         std::fs::write(
             self.index.join(id),
             project_root.to_string_lossy().as_bytes(),

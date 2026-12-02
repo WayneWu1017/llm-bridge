@@ -266,3 +266,35 @@ fn wait_many_interrupts_only_the_stale_one() {
     assert!(stdout.contains(&report_for("live1")), "{stdout}");
     assert!(stdout.find("dead1").unwrap() < stdout.find("live1").unwrap());
 }
+
+/// Review fix #1: a sandbox may hide the data dir or forbid creating it; the project-local
+/// state must still be found.
+#[test]
+fn wait_works_when_the_data_dir_cannot_be_created() {
+    let scratch = tempfile::tempdir().unwrap();
+    // A regular file where a folder would have to go.
+    let blocker = scratch.path().join("not-a-dir");
+    std::fs::write(&blocker, "x").unwrap();
+    let data = blocker.join("data");
+    let proj = tempfile::tempdir().unwrap();
+    write_state_in(
+        &proj.path().join(".llm-bridge/tasks/p9"),
+        proj.path(),
+        "p9",
+        "success",
+        Some(REPORT),
+        now(),
+    );
+    let sub = proj.path().join("web");
+    std::fs::create_dir_all(&sub).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_llm-bridge"))
+        .args(["wait", "p9"])
+        .env("LLM_BRIDGE_DATA_DIR", &data)
+        .env("LLM_BRIDGE_WAIT_POLL_MS", "50")
+        .current_dir(&sub)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{REPORT}\n"));
+}
