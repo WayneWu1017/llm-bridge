@@ -3,6 +3,7 @@
 pub mod detect;
 pub mod edit_json;
 pub mod edit_toml;
+pub mod exclude;
 pub mod markdown;
 
 use std::path::{Path, PathBuf};
