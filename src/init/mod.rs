@@ -213,6 +213,63 @@ fn read_existing(path: &Path, rel: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// Reported name of the exclude file (the real location can differ, see `exclude_path`).
+const EXCLUDE_REL: &str = ".git/info/exclude";
+
+struct ExcludePlan {
+    path: PathBuf,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+/// Work out the new `.git/info/exclude`. `strict` (local mode) makes a problem an error;
+/// otherwise the exclude file is simply left alone.
+fn plan_exclude(
+    root: &Path,
+    add: &[&str],
+    remove: &[&str],
+    strict: bool,
+) -> Result<Option<ExcludePlan>, String> {
+    let path = match exclude::exclude_path(root) {
+        Ok(p) => p,
+        Err(e) if strict => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if strict => return Err(format!("{}: {e}", path.display())),
+        Err(_) => return Ok(None),
+    };
+    let new = exclude::update(old.as_deref(), add, remove);
+    Ok(Some(ExcludePlan { path, old, new }))
+}
+
+fn apply_exclude(plan: ExcludePlan) -> Result<Action, String> {
+    let err = |e: std::io::Error| format!("{EXCLUDE_REL}: {e}");
+    if plan.new == plan.old {
+        return Ok(Action::Unchanged);
+    }
+    match plan.new {
+        Some(text) => {
+            write_atomic(&plan.path, &text).map_err(err)?;
+            Ok(if plan.old.is_some() {
+                Action::Updated
+            } else {
+                Action::Created
+            })
+        }
+        None => {
+            std::fs::remove_file(&plan.path).map_err(err)?;
+            Ok(Action::Removed)
+        }
+    }
+}
+
+fn rels(kinds: &[Kind]) -> Vec<&'static str> {
+    kinds.iter().map(|k| k.rel()).collect()
+}
+
 pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let verify = opts.verify.clone().or_else(|| detect::detect_verify(&root));
@@ -267,7 +324,27 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         });
     }
 
+    let exclude_plan = if opts.local {
+        plan_exclude(&root, &rels(&wanted), &[], true)?
+    } else {
+        let all = rels(&kinds_for(&opts.targets, Mode::Both));
+        plan_exclude(&root, &[], &all, false)?
+    };
+
     let mut notes = Vec::new();
+    if opts.local {
+        // `.git/info/exclude` cannot hide a file git already tracks.
+        for p in &plan {
+            let changed =
+                matches!(&p.change, Change::Write(t) if p.old.as_deref() != Some(t.as_str()));
+            if wanted.contains(&p.kind) && changed && exclude::is_tracked(&root, p.kind.rel()) {
+                notes.push(format!(
+                    "{} is already tracked by git: git status will show its changes (exclude cannot hide a tracked file)",
+                    p.kind.rel()
+                ));
+            }
+        }
+    }
     if !on_path("llm-bridge") {
         notes.push(
             "llm-bridge is not on PATH: run `cargo install --path <llm-bridge repo>` so clients can start it"
@@ -297,7 +374,16 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         );
     }
 
-    let files = apply(plan)?;
+    let mut files = apply(plan)?;
+    if let Some(ep) = exclude_plan {
+        let action = apply_exclude(ep)?;
+        if opts.local || action != Action::Unchanged {
+            files.push(FileResult {
+                rel: EXCLUDE_REL.to_string(),
+                action,
+            });
+        }
+    }
     if files
         .iter()
         .any(|f| f.rel == Kind::AgRule.rel() && f.action == Action::Removed)
@@ -315,6 +401,7 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
         .into_iter()
         .filter(|k| !still_needed(*k, &root, &opts.targets))
         .collect();
+    let removing = rels(&kinds);
     for (kind, path) in resolve_kinds(&root, kinds)? {
         let rel = kind.rel();
         let Some(old) = read_existing(&path, rel)? else {
@@ -332,7 +419,16 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
             change,
         });
     }
-    let files = apply(plan)?;
+    let mut files = apply(plan)?;
+    if let Some(ep) = plan_exclude(&root, &[], &removing, false)? {
+        let action = apply_exclude(ep)?;
+        if action != Action::Unchanged {
+            files.push(FileResult {
+                rel: EXCLUDE_REL.to_string(),
+                action,
+            });
+        }
+    }
     for dir in OWNED_DIRS {
         // remove_dir only succeeds on an empty directory.
         let _ = std::fs::remove_dir(root.join(dir));
@@ -848,7 +944,8 @@ mod tests {
         for f in &o.files {
             assert_eq!(f.action, Action::Unchanged, "{}", f.rel);
         }
-        assert_eq!(o.files.len(), LOCAL_FILES.len());
+        // The files plus the exclude row, which local mode always reports.
+        assert_eq!(o.files.len(), LOCAL_FILES.len() + 1);
     }
 
     #[test]
@@ -936,5 +1033,139 @@ mod tests {
         run_init(&o).unwrap();
         // Antigravity is still set up the shared way and reads AGENTS.md.
         assert!(read(p, "AGENTS.md").contains(markdown::START));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// A real repository, or `None` (test skipped) when git is not installed.
+    fn real_repo() -> Option<tempfile::TempDir> {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .ok()?;
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        Some(d)
+    }
+
+    fn exclude_text(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".git/info/exclude")).unwrap_or_default()
+    }
+
+    #[test]
+    fn local_init_git_status_is_clean() {
+        let Some(d) = real_repo() else { return };
+        let p = d.path();
+        std::fs::write(p.join("CLAUDE.md"), "# Mine\n").unwrap();
+        std::fs::write(p.join("AGENTS.md"), "# Agents\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "base"]);
+        run_init(&local_opts(p)).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        run_uninit(&opts(p)).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert!(!exclude_text(p).contains("llm-bridge"));
+    }
+
+    #[test]
+    fn local_init_records_exclude_row() {
+        let d = repo();
+        let o = run_init(&local_opts(d.path())).unwrap();
+        assert_eq!(action_of(&o, ".git/info/exclude"), Some(Action::Created));
+        let text = exclude_text(d.path());
+        for f in LOCAL_FILES {
+            assert!(text.contains(&format!("/{f}\n")), "{f}: {text}");
+        }
+        assert!(
+            !text.contains("CLAUDE.md") && !text.contains("AGENTS.md"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn shared_init_has_no_exclude_row() {
+        let d = repo();
+        let o = run_init(&opts(d.path())).unwrap();
+        assert_eq!(action_of(&o, ".git/info/exclude"), None);
+        assert!(!d.path().join(".git/info/exclude").exists());
+    }
+
+    #[test]
+    fn uninit_removes_exclude_block_and_restores_user_lines() {
+        let d = repo();
+        let p = d.path();
+        std::fs::create_dir_all(p.join(".git/info")).unwrap();
+        std::fs::write(p.join(".git/info/exclude"), "*.log\nmine").unwrap();
+        run_init(&local_opts(p)).unwrap();
+        assert!(exclude_text(p).starts_with("*.log\nmine"));
+        let o = run_uninit(&opts(p)).unwrap();
+        assert_eq!(exclude_text(p), "*.log\nmine");
+        assert_eq!(action_of(&o, ".git/info/exclude"), Some(Action::Updated));
+    }
+
+    #[test]
+    fn partial_uninit_keeps_other_targets_entries() {
+        let d = repo();
+        let p = d.path();
+        run_init(&local_opts(p)).unwrap();
+        let mut o = opts(p);
+        o.targets = vec![Target::Codex];
+        run_uninit(&o).unwrap();
+        let text = exclude_text(p);
+        assert!(text.contains("/.mcp.json\n"), "{text}");
+        assert!(text.contains("/.llm-bridge.toml\n"), "{text}");
+        assert!(!text.contains("/.codex/config.toml"), "{text}");
+    }
+
+    #[test]
+    fn shared_init_after_local_drops_exclude_entries() {
+        let d = repo();
+        let p = d.path();
+        run_init(&local_opts(p)).unwrap();
+        run_init(&opts(p)).unwrap();
+        assert!(
+            !exclude_text(p).contains("llm-bridge"),
+            "{}",
+            exclude_text(p)
+        );
+    }
+
+    #[test]
+    fn tracked_mcp_json_warns_but_is_still_written() {
+        let Some(d) = real_repo() else { return };
+        let p = d.path();
+        std::fs::write(p.join(".mcp.json"), "{\"mcpServers\":{}}\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "base"]);
+        let o = run_init(&local_opts(p)).unwrap();
+        let notes = o.notes.join("\n");
+        assert!(notes.contains(".mcp.json is already tracked"), "{notes}");
+        assert!(
+            !notes.contains(".llm-bridge.toml is already tracked"),
+            "{notes}"
+        );
+        assert!(read(p, ".mcp.json").contains("llm-bridge"));
+    }
+
+    #[test]
+    fn exclude_goes_to_the_real_git_dir_when_dot_git_is_a_file() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outer.path().join("real.git")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: ../real.git\n").unwrap();
+        run_init(&local_opts(&root)).unwrap();
+        let text = std::fs::read_to_string(outer.path().join("real.git/info/exclude")).unwrap();
+        assert!(text.contains("/.mcp.json\n"), "{text}");
+        assert!(root.join(".git").is_file());
     }
 }
