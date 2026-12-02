@@ -258,3 +258,18 @@ cargo clippy --all-targets -- -D warnings
 
 - 3 個任務的 verify 都是第一次就通過。報告顯示 `reasoning low`、單輪 context 約 2k tokens、輸出約 700 tokens，其中 reasoning 不到 100。
 - Strata 排隊實測：排在另一個請求後面的串流請求，約 10 秒就收到 header，之後每 10 秒收到一次 `: keep-alive`，直到輪到它。實測排隊長達 453 秒也不會因為閒置 timeout 而中斷。
+
+### 2026-12-02：接續任務與專案內狀態
+
+用 MCP 直接呼叫安裝好的 llm-bridge（`reasoning: "low"`），在暫存的 git 專案裡委派「加一個 `clamp(x, lo, hi)` 函式和測試」，一開始只給 `max_tool_calls: 3`，讓它撞限；再用 `continue_task`（`extra_tool_calls: 15`）接續：
+
+| 項目 | 結果 |
+|---|---|
+| 第 1 次 run | `gave_up`，3/3 tool calls（都在讀檔），4 秒，沒有改檔 |
+| `continue_task` | 同一個 task id，`success`，verify 第一次就通過，3/15 tool calls，7 秒；報告多一行 `run: 2 (continued; run 1 ended gave_up)` |
+| prefix cache | 第 2 次 run 的 `prompt computed 592 tokens (cache hit 81%)`：接續時不必重讀整段歷史 |
+| 專案裡的紀錄 | `.llm-bridge/tasks/<id>/` 有 `state.json`、`input.json`、`messages.jsonl`、`manifest.json`、`snapshots/`；`git status` 只看到被改的兩個檔案，看不到 `.llm-bridge/` |
+| `revert_task` | 兩個檔案都還原到第 1 次 run 之前 |
+| 工具 | MCP 工具清單是 6 個（多了 `continue_task`） |
+
+Antigravity 不加 `BypassSandbox`、用單一 `wait <id1> <id2>` 等兩件任務這一項還沒有實機驗證，結果見下一次更新。`thinking_budget` 有單元測試確認請求內容，沒有另外在 Strata 端觀察。
