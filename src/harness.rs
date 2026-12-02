@@ -166,7 +166,7 @@ pub async fn run_task(
         reminded: false,
     };
     let started = Instant::now();
-    let status = run.drive(backend, &input, limits, &cancel, started).await;
+    let mut status = run.drive(backend, &input, limits, &cancel, started).await;
     run.stats.verify_context = match run.stop {
         Some(StopReason::TimeLimit) => VerifyContext::TimeLimit,
         Some(StopReason::ToolLimit) => {
@@ -176,7 +176,17 @@ pub async fn run_task(
                 let remaining = Duration::from_secs(input.timeout_secs)
                     .saturating_sub(started.elapsed())
                     .max(Duration::from_secs(60));
-                run.run_verify(cmd, &input, remaining, &cancel).await;
+                match run.run_verify(cmd, &input, remaining, &cancel).await {
+                    None => status = TaskStatus::Cancelled,
+                    Some(v) if v.passed => {
+                        // The code works, but the model never said it was done.
+                        status = TaskStatus::Success;
+                        run.note.push_str(
+                            "; verify passed, but the model never called finish, so the work may be incomplete; compare the diff with the task",
+                        );
+                    }
+                    Some(_) => {}
+                }
                 VerifyContext::AfterToolLimit
             } else {
                 VerifyContext::Normal
@@ -1079,14 +1089,95 @@ mod tests {
         let mut l = limits();
         l.max_tool_calls = 2;
         let (out, p) = run_input(&e, &b, input(&e, Some("exit 0")), l).await;
-        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
         assert!(
             out.report
                 .contains("passed (run after the tool-call limit)"),
             "{}",
             out.report
         );
+        assert!(out.report.contains("never called finish"), "{}", out.report);
         assert_eq!(p.verify_attempts, 1);
+    }
+
+    fn failing_verify() -> &'static str {
+        "exit 1"
+    }
+
+    #[tokio::test]
+    async fn tool_limit_verify_failed_stays_gave_up() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, _) = run_input(&e, &b, input(&e, Some(failing_verify())), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp, "{}", out.report);
+        assert!(!out.report.contains("never called finish"));
+    }
+
+    #[tokio::test]
+    async fn tool_limit_without_verify_command_stays_gave_up() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp, "{}", out.report);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_post_limit_verify_is_cancelled() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let mut inp = input(&e, Some(slow));
+        inp.max_tool_calls = 2;
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let out = run_task(
+            &b,
+            inp,
+            &l,
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+            ProgressSink::new(Progress::default()).0,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled, "{}", out.report);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
