@@ -1,7 +1,7 @@
 # llm-bridge 第二輪調校：接續任務、專案內狀態、讀檔防護
 
 日期：2026-12-02
-狀態：已核准（2026-12-02）
+狀態：已實作（PR #5，2026-12-02）
 相關：`2026-12-01-delegation-tuning-design.md`（上一輪，已實作）、`2026-11-30-local-llm-mcp-design.md`（本體）、`2026-11-30-project-init-design.md`（init）
 
 ## 1. 目的
