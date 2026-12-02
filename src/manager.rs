@@ -10,13 +10,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::CodegraphPool;
 use crate::config::{Config, Limits, ProjectConfig};
-use crate::harness::{TaskInput, run_task};
+use crate::harness::{Resume, TaskInput, run_task};
 use crate::llm::ChatBackend;
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::sandbox::Sandbox;
 use crate::store::{
-    HEARTBEAT_SECS, RevertReport, STALE_CONFIRM_SECS, StaleWatch, TaskId, TaskState, TaskStatus,
-    TaskStore, is_stale, new_task_id, now_secs,
+    HEARTBEAT_SECS, RevertReport, STALE_CONFIRM_SECS, SavedInput, StaleWatch, TaskId, TaskState,
+    TaskStatus, TaskStore, is_stale, new_task_id, now_secs,
 };
 use crate::verify::{resolve_env, resolve_verify};
 
@@ -54,6 +54,41 @@ pub fn effective_reasoning(req: Option<&str>, config: &str) -> Option<String> {
         .or_else(|| (!config.is_empty()).then(|| config.to_string()))
 }
 
+/// Sent as the instruction when `continue_task` is given none.
+const DEFAULT_CONTINUE: &str = "Continue where you stopped. Finish the task, then call finish.";
+
+#[derive(Debug, Clone, Default)]
+pub struct ContinueRequest {
+    pub task_id: String,
+    pub instruction: Option<String>,
+    /// Tool calls for this run; default: what the previous run had. Clamped to the global limit.
+    pub extra_tool_calls: Option<u32>,
+}
+
+/// Marks a task as being continued until dropped; a second claim fails.
+struct ContinueClaim<'a> {
+    inner: &'a Inner,
+    id: TaskId,
+}
+
+impl<'a> ContinueClaim<'a> {
+    fn new(inner: &'a Inner, id: &str) -> Result<Self, String> {
+        if !inner.continuing.lock().unwrap().insert(id.to_string()) {
+            return Err(format!("task '{id}' is already being continued"));
+        }
+        Ok(ContinueClaim {
+            inner,
+            id: id.to_string(),
+        })
+    }
+}
+
+impl Drop for ContinueClaim<'_> {
+    fn drop(&mut self) {
+        self.inner.continuing.lock().unwrap().remove(&self.id);
+    }
+}
+
 /// The per-turn thinking cap to send: only with `low` / `medium` effort, never with
 /// `high`, `none` or no effort (measured: a cap on high effort lowers quality).
 pub fn effective_thinking_budget(effort: Option<&str>, config_budget: u32) -> Option<u32> {
@@ -73,6 +108,8 @@ struct Inner {
     log_dir: PathBuf,
     tasks: Mutex<HashMap<TaskId, Handle>>,
     project_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// Tasks whose `continue_task` is being set up right now.
+    continuing: Mutex<std::collections::HashSet<TaskId>>,
     heartbeat: Duration,
     /// How long a waiter watches a stale heartbeat before declaring the task dead.
     stale_confirm: Duration,
@@ -124,6 +161,7 @@ impl TaskManager {
                 log_dir,
                 tasks: Mutex::new(HashMap::new()),
                 project_locks: Mutex::new(HashMap::new()),
+                continuing: Mutex::new(Default::default()),
                 heartbeat: Duration::from_secs(HEARTBEAT_SECS),
                 stale_confirm: Duration::from_secs(STALE_CONFIRM_SECS),
             }),
@@ -167,35 +205,27 @@ impl TaskManager {
             runs: 1,
         };
         self.inner.store.save(&state).map_err(|e| e.to_string())?;
-        let slot: Slot = Arc::new(Mutex::new(Persisted {
-            state: state.clone(),
-            saved: true,
-        }));
-        let (tx, rx) = watch::channel(state.clone());
-        let cancel = CancellationToken::new();
         let limits = &self.inner.config.limits;
         let (max_tool_calls, timeout_secs) =
             effective_limits(req.max_tool_calls, req.timeout_secs, limits);
-        let (sink, progress_rx) = ProgressSink::new(Progress {
-            phase: Phase::Queued,
-            max_tool_calls,
-            max_verify_attempts: limits.max_verify_attempts,
-            timeout_secs,
-            ..Progress::default()
-        });
-        self.inner.tasks.lock().unwrap().insert(
-            id.clone(),
-            Handle {
-                state: rx,
-                progress: progress_rx,
-                cancel: cancel.clone(),
-            },
-        );
-
         let reasoning_effort = effective_reasoning(
             req.reasoning.as_deref(),
             &self.inner.config.llm.reasoning_effort,
         );
+        self.inner
+            .store
+            .save_input(
+                &id,
+                &SavedInput {
+                    task: req.task.clone(),
+                    files: req.files.clone(),
+                    verify: verify.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    max_tool_calls,
+                    timeout_secs,
+                },
+            )
+            .map_err(|e| e.to_string())?;
         let input = TaskInput {
             id: id.clone(),
             project_root: root.clone(),
@@ -212,6 +242,120 @@ impl TaskManager {
             timeout_secs,
             resume: None,
         };
+        self.start(state, input);
+        Ok(id)
+    }
+
+    /// Resume a finished task on the same id, from where its saved conversation stops.
+    /// Returns as soon as it is queued, like `delegate`.
+    pub async fn continue_task(&self, req: ContinueRequest) -> Result<TaskId, String> {
+        let id = req.task_id;
+        // Two continues of one task must not both pass the check below.
+        let _claim = ContinueClaim::new(&self.inner, &id)?;
+        let mut state = self.current_state(&id)?;
+        if !state.status.is_finished() {
+            return Err(format!(
+                "task '{id}' is still {}; wait for it or cancel it first",
+                state.status.as_str()
+            ));
+        }
+        let nothing = || {
+            format!(
+                "nothing to continue: no saved conversation for '{id}' (it started before \
+continue_task existed, or was cancelled before it started); use delegate_task"
+            )
+        };
+        let history = self
+            .inner
+            .store
+            .load_messages(&id)
+            .map_err(|e| e.to_string())?
+            .filter(|m| !m.is_empty())
+            .ok_or_else(nothing)?;
+        let saved = self
+            .inner
+            .store
+            .load_input(&id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(nothing)?;
+        let root = state.project_root.clone();
+        Sandbox::new(&root).map_err(|e| e.to_string())?;
+        let project = ProjectConfig::load(&root).map_err(|e| e.to_string())?;
+        let limits = &self.inner.config.limits;
+        let (max_tool_calls, timeout_secs) = effective_limits(
+            Some(req.extra_tool_calls.unwrap_or(saved.max_tool_calls)),
+            Some(saved.timeout_secs),
+            limits,
+        );
+        let saved = SavedInput {
+            max_tool_calls,
+            timeout_secs,
+            ..saved
+        };
+        self.inner
+            .store
+            .save_input(&id, &saved)
+            .map_err(|e| e.to_string())?;
+
+        let previous_status = state.status;
+        state.status = TaskStatus::Queued;
+        state.report = None;
+        state.runs += 1;
+        state.pid = std::process::id();
+        state.heartbeat_at = now_secs();
+        state.progress = None;
+        self.inner.store.save(&state).map_err(|e| e.to_string())?;
+        let input = TaskInput {
+            id: id.clone(),
+            project_root: root,
+            task: saved.task,
+            files: saved.files,
+            verify: saved.verify,
+            verify_env: resolve_env(&project),
+            thinking_budget: effective_thinking_budget(
+                saved.reasoning_effort.as_deref(),
+                self.inner.config.llm.thinking_budget,
+            ),
+            reasoning_effort: saved.reasoning_effort,
+            max_tool_calls,
+            timeout_secs,
+            resume: Some(Resume {
+                history,
+                instruction: req.instruction.unwrap_or_else(|| DEFAULT_CONTINUE.into()),
+                run: state.runs,
+                previous_status,
+            }),
+        };
+        self.start(state, input);
+        Ok(id)
+    }
+
+    /// Queue the (already saved) task and run it in the background: heartbeat, waiting
+    /// for the project's turn, the run itself, and publishing its end.
+    fn start(&self, state: TaskState, input: TaskInput) {
+        let id = state.id.clone();
+        let root = input.project_root.clone();
+        let slot: Slot = Arc::new(Mutex::new(Persisted {
+            state: state.clone(),
+            saved: true,
+        }));
+        let (tx, rx) = watch::channel(state.clone());
+        let cancel = CancellationToken::new();
+        let (sink, progress_rx) = ProgressSink::new(Progress {
+            phase: Phase::Queued,
+            max_tool_calls: input.max_tool_calls,
+            max_verify_attempts: self.inner.config.limits.max_verify_attempts,
+            timeout_secs: input.timeout_secs,
+            ..Progress::default()
+        });
+        self.inner.tasks.lock().unwrap().insert(
+            id,
+            Handle {
+                state: rx,
+                progress: progress_rx,
+                cancel: cancel.clone(),
+            },
+        );
         let inner = self.inner.clone();
         tokio::spawn(heartbeat(inner.clone(), slot.clone(), sink.clone()));
         let lock = self.project_lock(&root);
@@ -271,7 +415,6 @@ Changes made so far are kept; use revert_task to undo them.",
             }
             inner.publish(&slot, &tx, &state);
         });
-        Ok(id)
     }
 
     /// Wait up to `wait_secs` for the task to finish; returns its state either way.
@@ -747,6 +890,212 @@ mod tests {
             Some("medium")
         );
         assert_eq!(effective_reasoning(None, ""), None);
+    }
+
+    fn edit_turn(from: &str, to: &str) -> Result<crate::llm::ChatOutcome, crate::llm::LlmError> {
+        tool_turn(
+            "edit_file",
+            json!({"path": "src/a.txt", "old_text": from, "new_text": to}),
+        )
+    }
+
+    fn limited(root: &std::path::Path, calls: u32) -> DelegateRequest {
+        DelegateRequest {
+            max_tool_calls: Some(calls),
+            ..req(root)
+        }
+    }
+
+    fn cont(id: &str, extra: Option<u32>) -> ContinueRequest {
+        ContinueRequest {
+            task_id: id.into(),
+            instruction: None,
+            extra_tool_calls: extra,
+        }
+    }
+
+    #[tokio::test]
+    async fn continue_gave_up_task_to_success() {
+        let b = Arc::new(ScriptedBackend::new(vec![
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            edit_turn("hello", "bye"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]));
+        let e = env(b.clone());
+        let p = git_project();
+        let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        let first = e.mgr.wait(&id, 5).await.unwrap();
+        assert_eq!(first.status, TaskStatus::GaveUp);
+
+        let again = e.mgr.continue_task(cont(&id, Some(5))).await.unwrap();
+        assert_eq!(again, id);
+        let second = e.mgr.wait(&id, 5).await.unwrap();
+        assert_eq!(second.status, TaskStatus::Success, "{:?}", second.report);
+        let report = second.report.unwrap();
+        assert!(report.contains("run: 2"), "{report}");
+        assert_eq!(second.runs, 2);
+        // The second run's first request is the first run's conversation plus the instruction.
+        let reqs = b.requests();
+        assert_eq!(&reqs[1][..reqs[0].len()], &reqs[0][..]);
+        assert_eq!(
+            reqs[1].len(),
+            6,
+            "history of run 1 (5 messages) + the instruction"
+        );
+        assert_eq!(
+            reqs[1].last().unwrap().content.as_deref(),
+            Some(DEFAULT_CONTINUE)
+        );
+    }
+
+    #[tokio::test]
+    async fn continue_success_task_is_allowed() {
+        let mut script = edit_and_finish();
+        script.extend([
+            edit_turn("bye", "again"),
+            tool_turn("finish", json!({"summary": "ok"})),
+        ]);
+        let e = env(Arc::new(ScriptedBackend::new(script)));
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        assert_eq!(
+            e.mgr.wait(&id, 5).await.unwrap().status,
+            TaskStatus::Success
+        );
+        e.mgr.continue_task(cont(&id, None)).await.unwrap();
+        let s = e.mgr.wait(&id, 5).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Success);
+        assert_eq!(
+            std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+            "again\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn continue_running_task_is_refused() {
+        let b =
+            Arc::new(ScriptedBackend::new(edit_and_finish()).with_delay(Duration::from_secs(1)));
+        let e = env(b);
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        let err = e.mgr.continue_task(cont(&id, None)).await.unwrap_err();
+        assert!(err.contains("still"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn continue_without_history_is_refused() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![])));
+        let p = git_project();
+        e.store
+            .save(&TaskState {
+                id: "old9".into(),
+                project_root: p.path().into(),
+                task: "x".into(),
+                status: TaskStatus::GaveUp,
+                report: Some("r".into()),
+                pid: 1,
+                created_at: 0,
+                heartbeat_at: 0,
+                progress: None,
+                runs: 1,
+            })
+            .unwrap();
+        let err = e.mgr.continue_task(cont("old9", None)).await.unwrap_err();
+        assert!(err.contains("nothing to continue"), "{err}");
+        assert!(e.mgr.continue_task(cont("nope", None)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn continue_finished_task_of_another_process() {
+        let a = env(Arc::new(ScriptedBackend::new(vec![tool_turn(
+            "read_file",
+            json!({"path": "src/a.txt"}),
+        )])));
+        let p = git_project();
+        let id = a.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        assert_eq!(a.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+
+        let data = tempfile::tempdir().unwrap();
+        let other_store = TaskStore::new(data.path())
+            .unwrap()
+            .with_search_from(p.path());
+        let b = TaskManager::new(
+            Arc::new(ScriptedBackend::new(vec![
+                edit_turn("hello", "bye"),
+                tool_turn("finish", json!({"summary": "done"})),
+            ])),
+            Config::default(),
+            other_store,
+            CodegraphPool::new(None),
+            data.path().join("logs"),
+        );
+        b.continue_task(cont(&id, Some(5))).await.unwrap();
+        assert_eq!(b.wait(&id, 5).await.unwrap().status, TaskStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn continue_clamps_extra_tool_calls() {
+        let reads: Vec<_> = (0..60)
+            .map(|_| tool_turn("read_file", json!({"path": "src/a.txt"})))
+            .collect();
+        let e = env(Arc::new(ScriptedBackend::new(reads)));
+        let p = git_project();
+        let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        e.mgr.wait(&id, 5).await.unwrap();
+        e.mgr.continue_task(cont(&id, Some(1000))).await.unwrap();
+        let s = e.mgr.wait(&id, 20).await.unwrap();
+        let report = s.report.unwrap();
+        assert!(report.contains("40/40 tool calls"), "{report}");
+    }
+
+    /// Review focus 6: two continues, then revert goes back to before the first run.
+    #[tokio::test]
+    async fn revert_after_two_continues_restores_the_original() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![
+            edit_turn("hello", "one"),
+            edit_turn("one", "two"),
+            edit_turn("two", "three"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ])));
+        let p = git_project();
+        let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+        e.mgr.continue_task(cont(&id, Some(1))).await.unwrap();
+        assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+        e.mgr.continue_task(cont(&id, Some(5))).await.unwrap();
+        assert_eq!(
+            e.mgr.wait(&id, 5).await.unwrap().status,
+            TaskStatus::Success
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+            "three\n"
+        );
+        let r = e.mgr.revert(&id, false).unwrap();
+        assert_eq!(r.restored, vec!["src/a.txt".to_string()], "{r:?}");
+        assert_eq!(
+            std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_continue_runs_only_once() {
+        let e = env(Arc::new(
+            ScriptedBackend::new(vec![
+                tool_turn("read_file", json!({"path": "src/a.txt"})),
+                tool_turn("finish", json!({"summary": "done"})),
+            ])
+            .with_delay(Duration::from_millis(300)),
+        ));
+        let p = git_project();
+        let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        e.mgr.wait(&id, 5).await.unwrap();
+        let (a, b) = tokio::join!(
+            e.mgr.continue_task(cont(&id, None)),
+            e.mgr.continue_task(cont(&id, None))
+        );
+        assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "{a:?} {b:?}");
     }
 
     #[tokio::test]

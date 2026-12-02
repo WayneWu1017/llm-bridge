@@ -11,7 +11,7 @@ use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::llm::LlmClient;
-use crate::manager::{CancelOutcome, DelegateRequest, TaskManager};
+use crate::manager::{CancelOutcome, ContinueRequest, DelegateRequest, TaskManager};
 use crate::progress::{state_text, status_line};
 use crate::store::now_secs;
 
@@ -77,6 +77,21 @@ pub struct AwaitParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ContinueParams {
+    /// Task id from delegate_task.
+    pub task_id: String,
+    /// What to do next, e.g. "also handle the empty list" (default: finish the task).
+    #[serde(default)]
+    pub instruction: Option<String>,
+    /// Tool calls for this run (default: same as the task's last run; at most the server's limit).
+    #[serde(default)]
+    pub extra_tool_calls: Option<u32>,
+    /// Seconds to wait for the result before returning "running" (default 45).
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskIdParams {
     /// Task id from delegate_task.
     pub task_id: String,
@@ -136,6 +151,25 @@ impl Bridge {
             timeout_secs: p.timeout_secs,
         };
         let id = match self.manager.delegate(req).await {
+            Ok(id) => id,
+            Err(e) => return fail(e),
+        };
+        self.wait_text(&id, p.wait_secs).await
+    }
+
+    #[tool(
+        description = "Resume a finished task from where it stopped: same task id, keeps the files it changed and what the local model already read. Use it after gave_up or verify_failed when the changes head the right way, or to ask for a follow-up change after success. Returns 'running' with the task id if not done within wait_secs."
+    )]
+    async fn continue_task(
+        &self,
+        Parameters(p): Parameters<ContinueParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = ContinueRequest {
+            task_id: p.task_id,
+            instruction: p.instruction,
+            extra_tool_calls: p.extra_tool_calls,
+        };
+        let id = match self.manager.continue_task(req).await {
             Ok(id) => id,
             Err(e) => return fail(e),
         };

@@ -256,6 +256,9 @@ pub fn limit_reminder(
     timeout: Duration,
 ) -> Option<String> {
     let calls_left = max_calls.saturating_sub(tool_calls);
+    if calls_left == 0 {
+        return None;
+    }
     let low_calls = calls_left <= (max_calls / 8).max(3);
     let low_time = elapsed >= timeout * 4 / 5;
     if !(low_calls || low_time) {
@@ -1265,6 +1268,10 @@ mod tests {
         let r = limit_reminder(0, 40, min(24), min(30)).unwrap();
         assert!(r.contains("about 6 minutes"), "{r}");
         assert_eq!(limit_reminder(0, 10, min(0), min(30)), None);
+        // No tool calls left means no further turn: nothing to remind about (and the
+        // saved conversation of a continued task should not end on a stale warning).
+        assert_eq!(limit_reminder(40, 40, min(1), min(30)), None);
+        assert_eq!(limit_reminder(40, 40, min(29), min(30)), None);
     }
 
     #[tokio::test]
