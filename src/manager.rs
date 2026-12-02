@@ -939,8 +939,8 @@ mod tests {
         assert_eq!(&reqs[1][..reqs[0].len()], &reqs[0][..]);
         assert_eq!(
             reqs[1].len(),
-            6,
-            "history of run 1 (5 messages) + the instruction"
+            5,
+            "history of run 1 (4 messages) + the instruction"
         );
         assert_eq!(
             reqs[1].last().unwrap().content.as_deref(),
