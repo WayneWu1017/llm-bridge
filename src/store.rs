@@ -300,11 +300,23 @@ impl TaskStore {
     }
 
     /// Append `msgs` to the task's conversation (`messages.jsonl`, one message per line).
+    /// A half-written last line left by a crash is cut off first, so the new batch never
+    /// glues onto it.
     pub fn append_messages(&self, id: &str, msgs: &[ChatMessage]) -> io::Result<()> {
         use std::io::Write;
         let Some(dir) = self.locate(id) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "unknown task"));
         };
+        let path = dir.join("messages.jsonl");
+        if let Ok(old) = std::fs::read(&path)
+            && old.last().is_some_and(|b| *b != b'\n')
+        {
+            let keep = old.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(keep as u64)?;
+        }
         let mut text = String::new();
         for m in msgs {
             text.push_str(&serde_json::to_string(m)?);
@@ -313,11 +325,13 @@ impl TaskStore {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("messages.jsonl"))?;
+            .open(&path)?;
         f.write_all(text.as_bytes())
     }
 
-    /// The saved conversation; None when the task never saved one.
+    /// The saved conversation, up to the last point where every tool call has its result;
+    /// None when the task never saved one. A half-written last line (a crash mid-write)
+    /// is ignored; a broken line anywhere else is an error.
     pub fn load_messages(&self, id: &str) -> io::Result<Option<Vec<ChatMessage>>> {
         let Some(dir) = self.locate(id) else {
             return Ok(None);
@@ -327,11 +341,16 @@ impl TaskStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        text.lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).map_err(io::Error::from))
-            .collect::<io::Result<Vec<_>>>()
-            .map(Some)
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut msgs = Vec::with_capacity(lines.len());
+        for (i, l) in lines.iter().enumerate() {
+            match serde_json::from_str::<ChatMessage>(l) {
+                Ok(m) => msgs.push(m),
+                Err(_) if i + 1 == lines.len() => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Some(consistent_prefix(msgs)))
     }
 
     /// Interrupt the task only if its file still holds what the caller judged dead;
@@ -416,6 +435,37 @@ Changes made so far are kept; use revert_task to undo them.",
         }
         Ok(report)
     }
+}
+
+/// The longest start of `msgs` in which every assistant tool call has its tool result
+/// before anything else follows (what the model server accepts as a history).
+fn consistent_prefix(mut msgs: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut pending: Vec<String> = Vec::new();
+    let mut ok_len = 0;
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role == "tool" {
+            let Some(at) = m
+                .tool_call_id
+                .as_ref()
+                .and_then(|id| pending.iter().position(|p| p == id))
+            else {
+                break;
+            };
+            pending.remove(at);
+        } else {
+            if !pending.is_empty() {
+                break;
+            }
+            if let Some(calls) = &m.tool_calls {
+                pending = calls.iter().map(|c| c.id.clone()).collect();
+            }
+        }
+        if pending.is_empty() {
+            ok_len = i + 1;
+        }
+    }
+    msgs.truncate(ok_len);
+    msgs
 }
 
 /// `<root>/.llm-bridge/tasks/<id>`
@@ -782,7 +832,10 @@ mod tests {
             .append_messages("m1", &[ChatMessage::system("s"), ChatMessage::user("u")])
             .unwrap();
         store
-            .append_messages("m1", &[ChatMessage::tool_result("c1", "r")])
+            .append_messages(
+                "m1",
+                &[tool_call_msg("c1"), ChatMessage::tool_result("c1", "r")],
+            )
             .unwrap();
         let got = store.load_messages("m1").unwrap().unwrap();
         assert_eq!(
@@ -790,9 +843,98 @@ mod tests {
             vec![
                 ChatMessage::system("s"),
                 ChatMessage::user("u"),
+                tool_call_msg("c1"),
                 ChatMessage::tool_result("c1", "r")
             ]
         );
+    }
+
+    fn tool_call_msg(id: &str) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: crate::llm::FunctionCall {
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            tool_call_id: None,
+        }
+    }
+
+    fn write_lines(store: &TaskStore, id: &str, raw: &str) {
+        std::fs::write(store.locate(id).unwrap().join("messages.jsonl"), raw).unwrap();
+    }
+
+    fn line(m: &ChatMessage) -> String {
+        format!(
+            "{}
+",
+            serde_json::to_string(m).unwrap()
+        )
+    }
+
+    /// Review fix #4: a crash can leave half a line at the end of the saved conversation.
+    #[test]
+    fn load_messages_ignores_a_partial_last_line() {
+        let (_d, p, store) = setup();
+        store.save(&state("p1", p.path())).unwrap();
+        let raw = format!(
+            "{}{}{{\"role\":\"assi",
+            line(&ChatMessage::system("s")),
+            line(&ChatMessage::user("u"))
+        );
+        write_lines(&store, "p1", &raw);
+        let got = store.load_messages("p1").unwrap().unwrap();
+        assert_eq!(got, vec![ChatMessage::system("s"), ChatMessage::user("u")]);
+    }
+
+    #[test]
+    fn load_messages_cuts_back_to_a_consistent_point() {
+        let (_d, p, store) = setup();
+        store.save(&state("p2", p.path())).unwrap();
+        let raw = format!(
+            "{}{}{}{}{}",
+            line(&ChatMessage::system("s")),
+            line(&ChatMessage::user("u")),
+            line(&tool_call_msg("c1")),
+            line(&ChatMessage::tool_result("c1", "r")),
+            line(&tool_call_msg("c2")), // its result never made it to disk
+        );
+        write_lines(&store, "p2", &raw);
+        let got = store.load_messages("p2").unwrap().unwrap();
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got.last().unwrap().role, "tool");
+    }
+
+    #[test]
+    fn load_messages_still_fails_on_a_bad_line_in_the_middle() {
+        let (_d, p, store) = setup();
+        store.save(&state("p3", p.path())).unwrap();
+        let raw = format!(
+            "{}garbage
+{}",
+            line(&ChatMessage::system("s")),
+            line(&ChatMessage::user("u"))
+        );
+        write_lines(&store, "p3", &raw);
+        assert!(store.load_messages("p3").is_err());
+    }
+
+    #[test]
+    fn append_after_a_partial_line_does_not_glue_onto_it() {
+        let (_d, p, store) = setup();
+        store.save(&state("p4", p.path())).unwrap();
+        let raw = format!("{}{{\"role\":\"use", line(&ChatMessage::system("s")));
+        write_lines(&store, "p4", &raw);
+        store
+            .append_messages("p4", &[ChatMessage::user("u")])
+            .unwrap();
+        let got = store.load_messages("p4").unwrap().unwrap();
+        assert_eq!(got, vec![ChatMessage::system("s"), ChatMessage::user("u")]);
     }
 
     #[test]
