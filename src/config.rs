@@ -21,6 +21,10 @@ pub struct LlmConfig {
     pub api_key: String,
     /// Sent as `reasoning_effort` on every chat request; "" = do not send it.
     pub reasoning_effort: String,
+    /// Per-turn cap on thinking tokens, sent as `thinking_budget` only together with a
+    /// `low` or `medium` effort (a cap on high effort cuts its reasoning mid-way and
+    /// hurts quality). 0 = never send it.
+    pub thinking_budget: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +52,7 @@ impl Default for LlmConfig {
             model: "iq3_s".into(),
             api_key: String::new(),
             reasoning_effort: "medium".into(),
+            thinking_budget: 4096,
         }
     }
 }
@@ -149,6 +154,26 @@ mod tests {
         let p = dir.path().join("config.toml");
         std::fs::write(&p, "[limits]\nmax_tool_rounds = 12\n").unwrap();
         assert_eq!(Config::load_from(&p).unwrap().limits.max_tool_calls, 12);
+    }
+
+    #[test]
+    fn thinking_budget_defaults_to_4096() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::load_from(&dir.path().join("nope.toml")).unwrap();
+        assert_eq!(c.llm.thinking_budget, 4096);
+    }
+
+    #[test]
+    fn thinking_budget_zero_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[llm]
+thinking_budget = 0\n",
+        )
+        .unwrap();
+        assert_eq!(Config::load_from(&p).unwrap().llm.thinking_budget, 0);
     }
 
     #[test]

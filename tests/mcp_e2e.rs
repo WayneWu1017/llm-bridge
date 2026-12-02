@@ -121,7 +121,7 @@ fn task_id(report: &str) -> String {
 }
 
 #[tokio::test]
-async fn e2e_lists_five_tools() {
+async fn e2e_lists_six_tools() {
     let h = start().await;
     let tools = h.client.list_all_tools().await.unwrap();
     let mut names: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
@@ -132,6 +132,7 @@ async fn e2e_lists_five_tools() {
             "await_task",
             "bridge_status",
             "cancel_task",
+            "continue_task",
             "delegate_task",
             "revert_task"
         ]

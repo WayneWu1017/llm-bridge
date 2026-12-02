@@ -11,7 +11,7 @@ use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::llm::LlmClient;
-use crate::manager::{CancelOutcome, DelegateRequest, TaskManager};
+use crate::manager::{CancelOutcome, ContinueRequest, DelegateRequest, TaskManager};
 use crate::progress::{state_text, status_line};
 use crate::store::now_secs;
 
@@ -39,7 +39,8 @@ pub struct DelegateParams {
     #[serde(default)]
     pub reasoning: Option<Reasoning>,
     /// Tool-call budget for this task (default and maximum: the server's limit, 40).
-    /// Use a smaller one, e.g. 15, for small tasks so they give up early instead of wandering.
+    /// 15 for a change in one file; 30-40 when several files are involved or it has to read
+    /// a few files first. A budget that is too small only ends the task early.
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
     /// Time limit for this task in seconds (60 up to the server's limit, default 1800).
@@ -72,6 +73,21 @@ pub struct AwaitParams {
     /// Task id from delegate_task.
     pub task_id: String,
     /// Seconds to wait before returning "running" again (default 45).
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ContinueParams {
+    /// Task id from delegate_task.
+    pub task_id: String,
+    /// What to do next, e.g. "also handle the empty list" (default: finish the task).
+    #[serde(default)]
+    pub instruction: Option<String>,
+    /// Tool calls for this run (default: same as the task's last run; at most the server's limit).
+    #[serde(default)]
+    pub extra_tool_calls: Option<u32>,
+    /// Seconds to wait for the result before returning "running" (default 45).
     #[serde(default)]
     pub wait_secs: Option<u64>,
 }
@@ -136,6 +152,25 @@ impl Bridge {
             timeout_secs: p.timeout_secs,
         };
         let id = match self.manager.delegate(req).await {
+            Ok(id) => id,
+            Err(e) => return fail(e),
+        };
+        self.wait_text(&id, p.wait_secs).await
+    }
+
+    #[tool(
+        description = "Resume a finished task from where it stopped: same task id, keeps the files it changed and what the local model already read. Use it after gave_up or verify_failed when the changes head the right way, or to ask for a follow-up change after success. Returns 'running' with the task id if not done within wait_secs."
+    )]
+    async fn continue_task(
+        &self,
+        Parameters(p): Parameters<ContinueParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = ContinueRequest {
+            task_id: p.task_id,
+            instruction: p.instruction,
+            extra_tool_calls: p.extra_tool_calls,
+        };
+        let id = match self.manager.continue_task(req).await {
             Ok(id) => id,
             Err(e) => return fail(e),
         };
@@ -243,7 +278,7 @@ impl Bridge {
 #[tool_handler(
     router = self.tool_router,
     name = "llm-bridge",
-    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nSize it: `reasoning: \"low\"` and a smaller `max_tool_calls` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id>` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
+    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nSize it: `reasoning: \"low\"` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`. `max_tool_calls`: 15 for one file, 30-40 for several.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id> [<task_id> ...]` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nOn gave_up or verify_failed with a diff that heads the right way, call continue_task instead of starting over.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
 )]
 impl ServerHandler for Bridge {}
 

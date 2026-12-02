@@ -45,6 +45,16 @@ pub struct RunStats {
     pub reasoning_tokens: Option<u64>,
     /// The level sent to the model; None = nothing sent (server default).
     pub reasoning_effort: Option<String>,
+    /// 0 or 1 for a task's first run; 2, 3, ... for runs started by `continue_task`.
+    pub run: u32,
+    /// How the previous run ended, for a continued run.
+    pub continued_from: Option<TaskStatus>,
+    /// Sum of `prompt_tokens` over turns.
+    pub prompt_tokens: u64,
+    /// Sum of prompt tokens served from the server's cache, over turns that reported it.
+    pub cached_tokens: u64,
+    /// Turns whose response said how much of the prompt was cached.
+    pub cache_reported_turns: u32,
     pub verify_context: VerifyContext,
 }
 
@@ -137,6 +147,14 @@ pub fn render(
             format!("verify: `{cmd}` FAILED ({why}){after_limit}\n{}", v.tail)
         }
     });
+    if let (true, Some(prev)) = (stats.run >= 2, stats.continued_from) {
+        lines.push(format!(
+            "run: {} (continued; run {} ended {})",
+            stats.run,
+            stats.run - 1,
+            prev.as_str()
+        ));
+    }
     lines.push(format!(
         "work: {} model turns, {}/{} tool calls, {}/{} verify attempts, {}",
         stats.model_turns,
@@ -150,8 +168,22 @@ pub fn render(
         .reasoning_tokens
         .map(|n| format!(" (reasoning {})", format_tokens(n)))
         .unwrap_or_default();
+    // Only when every turn said how much was cached: a partial sum would mislead.
+    let cache = if stats.model_turns > 0
+        && stats.cache_reported_turns == stats.model_turns
+        && stats.prompt_tokens > 0
+    {
+        let computed = stats.prompt_tokens.saturating_sub(stats.cached_tokens);
+        let hit = (stats.cached_tokens * 100 + stats.prompt_tokens / 2) / stats.prompt_tokens;
+        format!(
+            ", prompt computed {} tokens (cache hit {hit}%)",
+            format_tokens(computed)
+        )
+    } else {
+        String::new()
+    };
     lines.push(format!(
-        "local model: reasoning {}, peak context {} tokens, output {} tokens{reasoning}",
+        "local model: reasoning {}, peak context {} tokens, output {} tokens{reasoning}{cache}",
         stats.reasoning_effort.as_deref().unwrap_or("default"),
         format_tokens(stats.peak_context),
         format_tokens(stats.completion_tokens),
@@ -322,6 +354,54 @@ mod tests {
         let line = out.lines().find(|l| l.starts_with("local model:")).unwrap();
         assert!(line.contains("reasoning default"), "{line}");
         assert!(line.ends_with("output 40.6k tokens"), "{line}");
+    }
+
+    #[test]
+    fn render_has_run_line_only_after_the_first_run() {
+        let first = render("t1", TaskStatus::Success, &[], None, None, &stats(), "");
+        assert!(!first.contains("\nrun:"), "{first}");
+        let again = RunStats {
+            run: 2,
+            continued_from: Some(TaskStatus::GaveUp),
+            ..stats()
+        };
+        let out = render("t1", TaskStatus::Success, &[], None, None, &again, "");
+        let lines: Vec<&str> = out.lines().collect();
+        let i = lines.iter().position(|l| l.starts_with("run:")).unwrap();
+        assert_eq!(lines[i], "run: 2 (continued; run 1 ended gave_up)");
+        assert!(lines[i - 1].starts_with("verify:"), "{out}");
+        assert!(lines[i + 1].starts_with("work:"), "{out}");
+    }
+
+    #[test]
+    fn render_shows_cache_stats() {
+        let s = RunStats {
+            model_turns: 2,
+            prompt_tokens: 1000,
+            cached_tokens: 930,
+            cache_reported_turns: 2,
+            ..stats()
+        };
+        let out = render("t1", TaskStatus::Success, &[], None, None, &s, "");
+        let line = out.lines().find(|l| l.starts_with("local model:")).unwrap();
+        assert!(
+            line.ends_with(", prompt computed 70 tokens (cache hit 93%)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn render_omits_cache_stats_when_any_turn_is_unreported() {
+        let s = RunStats {
+            model_turns: 3,
+            prompt_tokens: 1000,
+            cached_tokens: 930,
+            cache_reported_turns: 2,
+            ..stats()
+        };
+        let out = render("t1", TaskStatus::Success, &[], None, None, &s, "");
+        assert!(!out.contains("cache hit"), "{out}");
+        assert!(!out.contains("prompt computed"), "{out}");
     }
 
     #[test]

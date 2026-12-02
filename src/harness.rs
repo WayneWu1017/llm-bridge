@@ -34,9 +34,26 @@ pub struct TaskInput {
     pub verify_env: Vec<(String, String)>,
     /// Sent as `reasoning_effort` with every model request.
     pub reasoning_effort: Option<String>,
+    /// Sent as `thinking_budget` with every model request (only with low/medium effort).
+    pub thinking_budget: Option<u32>,
     /// This task's limits (already clamped to the global ones).
     pub max_tool_calls: u32,
     pub timeout_secs: u64,
+    /// Set when this run continues an earlier one (`continue_task`).
+    pub resume: Option<Resume>,
+}
+
+/// An earlier run's conversation, to be continued with a new instruction.
+#[derive(Debug, Clone)]
+pub struct Resume {
+    /// Everything saved so far, system message included; sent unchanged.
+    pub history: Vec<ChatMessage>,
+    /// Appended to the history as a user message.
+    pub instruction: String,
+    /// 2 for the first continuation, 3 for the next, ...
+    pub run: u32,
+    /// How the run before this one ended.
+    pub previous_status: TaskStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -55,7 +72,7 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
     vec![
         def(
             "read_file",
-            "Read a text file with line numbers (max 400 lines per call).",
+            "Read a text file with line numbers (max 400 lines per call). Files over 256 KiB need start_line/end_line; find the part with grep first.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": "Path relative to the repository root"},
                 "start_line": {"type": "integer", "description": "First line to show (1-based)"},
@@ -151,7 +168,10 @@ pub async fn run_task(
         rec,
         codegraph,
         log_path: log_path.to_path_buf(),
+        store: store.clone(),
         stats: RunStats {
+            run: input.resume.as_ref().map_or(0, |r| r.run),
+            continued_from: input.resume.as_ref().map(|r| r.previous_status),
             max_tool_calls: input.max_tool_calls,
             max_verify_attempts: limits.max_verify_attempts,
             reasoning_effort: input.reasoning_effort.clone(),
@@ -164,7 +184,7 @@ pub async fn run_task(
         reminded: false,
     };
     let started = Instant::now();
-    let status = run.drive(backend, &input, limits, &cancel, started).await;
+    let mut status = run.drive(backend, &input, limits, &cancel, started).await;
     run.stats.verify_context = match run.stop {
         Some(StopReason::TimeLimit) => VerifyContext::TimeLimit,
         Some(StopReason::ToolLimit) => {
@@ -174,7 +194,17 @@ pub async fn run_task(
                 let remaining = Duration::from_secs(input.timeout_secs)
                     .saturating_sub(started.elapsed())
                     .max(Duration::from_secs(60));
-                run.run_verify(cmd, &input, remaining, &cancel).await;
+                match run.run_verify(cmd, &input, remaining, &cancel).await {
+                    None => status = TaskStatus::Cancelled,
+                    Some(v) if v.passed => {
+                        // The code works, but the model never said it was done.
+                        status = TaskStatus::Success;
+                        run.note.push_str(
+                            "; verify passed, but the model never called finish, so the work may be incomplete; compare the diff with the task",
+                        );
+                    }
+                    Some(_) => {}
+                }
                 VerifyContext::AfterToolLimit
             } else {
                 VerifyContext::Normal
@@ -198,6 +228,7 @@ pub async fn run_task(
 }
 
 struct Run {
+    store: TaskStore,
     sb: Sandbox,
     rec: TaskRecorder,
     codegraph: Option<Arc<CodegraphClient>>,
@@ -225,6 +256,9 @@ pub fn limit_reminder(
     timeout: Duration,
 ) -> Option<String> {
     let calls_left = max_calls.saturating_sub(tool_calls);
+    if calls_left == 0 {
+        return None;
+    }
     let low_calls = calls_left <= (max_calls / 8).max(3);
     let low_time = elapsed >= timeout * 4 / 5;
     if !(low_calls || low_time) {
@@ -254,10 +288,20 @@ impl Run {
         if self.codegraph.is_some() {
             tools.extend(codegraph::tool_defs());
         }
-        let mut messages = vec![
-            ChatMessage::system(system_prompt(self.codegraph.is_some())),
-            ChatMessage::user(task_message(&input.task, &input.files)),
-        ];
+        let mut messages = match &input.resume {
+            Some(r) => {
+                let mut m = r.history.clone();
+                m.push(ChatMessage::user(r.instruction.clone()));
+                m
+            }
+            None => vec![
+                ChatMessage::system(system_prompt(self.codegraph.is_some())),
+                ChatMessage::user(task_message(&input.task, &input.files)),
+            ],
+        };
+        // Messages before this index are on disk; only whole batches are ever saved.
+        let mut saved = input.resume.as_ref().map_or(0, |r| r.history.len());
+        self.save_messages(&input.id, &messages, &mut saved);
         let budget = Duration::from_secs(input.timeout_secs);
         let sink = self.progress.clone();
         let on_delta = move |p: StreamPhase| {
@@ -297,6 +341,7 @@ impl Run {
                 messages: &messages,
                 tools: &tools,
                 reasoning_effort: input.reasoning_effort.as_deref(),
+                thinking_budget: input.thinking_budget,
             };
             // A streaming turn never hits the idle timeout, so the task limit is enforced here.
             let deadline = tokio::time::Instant::from_std(started + budget);
@@ -319,6 +364,11 @@ impl Run {
             self.stats.model_turns += 1;
             self.stats.peak_context = self.stats.peak_context.max(outcome.prompt_tokens);
             self.stats.completion_tokens += outcome.completion_tokens;
+            self.stats.prompt_tokens += outcome.prompt_tokens;
+            if let Some(cached) = outcome.cache_n {
+                self.stats.cached_tokens += cached;
+                self.stats.cache_reported_turns += 1;
+            }
             if let Some(r) = outcome.reasoning_tokens {
                 *self.stats.reasoning_tokens.get_or_insert(0) += r;
             }
@@ -341,6 +391,15 @@ impl Run {
                 .filter(|c| c.function.name != "finish")
                 .chain(calls.iter().filter(|c| c.function.name == "finish"));
             for call in ordered {
+                if finished.is_some() {
+                    // A second `finish` in the same batch: answer it, so the saved
+                    // conversation has a result for every call, but do no work.
+                    messages.push(ChatMessage::tool_result(
+                        &call.id,
+                        "ignored: the task already finished",
+                    ));
+                    continue;
+                }
                 self.stats.tool_calls += 1;
                 let n = self.stats.tool_calls;
                 self.progress.update(|p| p.tool_calls = n);
@@ -349,9 +408,9 @@ impl Run {
                         .finish(&call.function.arguments, input, limits, started, cancel)
                         .await
                     {
-                        FinishOutcome::Done(status) => {
+                        FinishOutcome::Done(status, text) => {
                             finished = Some(status);
-                            String::from("finished")
+                            text
                         }
                         FinishOutcome::Retry(feedback) => feedback,
                     }
@@ -362,6 +421,7 @@ impl Run {
                         p.last_tool = Some(label);
                     });
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return TaskStatus::Cancelled,
                         r = self.dispatch(&call.function.name, &call.function.arguments) => r,
                     }
@@ -371,9 +431,6 @@ impl Run {
                     "arguments": call.function.arguments,
                     "result": result.chars().take(500).collect::<String>(),
                 }));
-                if finished.is_some() {
-                    break;
-                }
                 messages.push(ChatMessage::tool_result(&call.id, result));
             }
             if finished.is_none() && !self.reminded {
@@ -389,6 +446,7 @@ impl Run {
                     self.reminded = true;
                 }
             }
+            self.save_messages(&input.id, &messages, &mut saved);
             self.log(json!({
                 "round": round,
                 "request_messages": request_len,
@@ -417,22 +475,25 @@ impl Run {
             .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(String::from))
             .unwrap_or_default();
         let Some(cmd) = input.verify.as_deref() else {
-            return FinishOutcome::Done(TaskStatus::Success);
+            return FinishOutcome::Done(TaskStatus::Success, "finished".into());
         };
         let remaining = Duration::from_secs(input.timeout_secs)
             .saturating_sub(started.elapsed())
             .max(Duration::from_secs(10));
         let Some(result) = self.run_verify(cmd, input, remaining, cancel).await else {
-            return FinishOutcome::Done(TaskStatus::Cancelled);
+            return FinishOutcome::Done(
+                TaskStatus::Cancelled,
+                "cancelled before verification finished".into(),
+            );
         };
         let feedback = format!(
             "Verification `{cmd}` failed. Fix the problem, then call finish again.\n{}",
             result.tail
         );
         if result.passed {
-            FinishOutcome::Done(TaskStatus::Success)
+            FinishOutcome::Done(TaskStatus::Success, "finished".into())
         } else if self.stats.verify_attempts >= limits.max_verify_attempts {
-            FinishOutcome::Done(TaskStatus::VerifyFailed)
+            FinishOutcome::Done(TaskStatus::VerifyFailed, truncate_output(feedback))
         } else {
             FinishOutcome::Retry(truncate_output(feedback))
         }
@@ -514,6 +575,15 @@ impl Run {
         }
     }
 
+    /// Append `messages[*saved..]` to the task's saved conversation. A failure is only
+    /// logged: the task goes on, it just could not be continued later.
+    fn save_messages(&self, id: &str, messages: &[ChatMessage], saved: &mut usize) {
+        match self.store.append_messages(id, &messages[*saved..]) {
+            Ok(()) => *saved = messages.len(),
+            Err(e) => tracing::warn!("cannot save the conversation of task {id}: {e}"),
+        }
+    }
+
     fn log(&self, entry: serde_json::Value) {
         use std::io::Write;
         if let Some(parent) = self.log_path.parent() {
@@ -530,7 +600,8 @@ impl Run {
 }
 
 enum FinishOutcome {
-    Done(TaskStatus),
+    /// The task ends; the text is the `finish` call's result in the saved conversation.
+    Done(TaskStatus, String),
     Retry(String),
 }
 
@@ -596,9 +667,216 @@ mod tests {
             verify: verify.map(String::from),
             verify_env: Vec::new(),
             reasoning_effort: None,
+            thinking_budget: None,
             max_tool_calls: 40,
             timeout_secs: 60,
+            resume: None,
         }
+    }
+
+    /// Every assistant tool call has its tool result before anything else follows.
+    fn assert_consistent(msgs: &[ChatMessage]) {
+        let mut pending: Vec<String> = Vec::new();
+        for m in msgs {
+            match m.role.as_str() {
+                "tool" => {
+                    let id = m.tool_call_id.clone().unwrap();
+                    let at = pending.iter().position(|p| *p == id);
+                    assert!(at.is_some(), "tool result {id} without a call: {msgs:#?}");
+                    pending.remove(at.unwrap());
+                }
+                role => {
+                    assert!(
+                        pending.is_empty(),
+                        "{pending:?} unanswered before a {role} message"
+                    );
+                    if let Some(calls) = &m.tool_calls {
+                        pending = calls.iter().map(|c| c.id.clone()).collect();
+                    }
+                }
+            }
+        }
+        assert!(
+            pending.is_empty(),
+            "unanswered tool calls at the end: {pending:?}"
+        );
+    }
+
+    fn saved(e: &Env) -> Vec<ChatMessage> {
+        e.store.load_messages("t1").unwrap().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn conversation_is_saved_after_each_batch() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        let msgs = saved(&e);
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "assistant", "tool"]
+        );
+        assert_eq!(msgs.last().unwrap().content.as_deref(), Some("finished"));
+        assert_consistent(&msgs);
+    }
+
+    #[tokio::test]
+    async fn saved_history_has_no_dangling_tool_calls() {
+        let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+        let fin = || tool_turn("finish", json!({"summary": "done"}));
+        // Tool-call limit.
+        let e = env();
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        run_input(
+            &e,
+            &ScriptedBackend::new(vec![read(), read(), read()]),
+            input(&e, None),
+            l,
+        )
+        .await;
+        assert_consistent(&saved(&e));
+        // Verify attempts used up: the last finish gets the failure text as its result.
+        let e = env();
+        let (out, _) = run_input(
+            &e,
+            &ScriptedBackend::new(vec![fin(), fin(), fin()]),
+            input(&e, Some("exit 1")),
+            limits(),
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::VerifyFailed);
+        let msgs = saved(&e);
+        assert_consistent(&msgs);
+        assert!(
+            msgs.last()
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("failed")
+        );
+        // The model server fails on the second turn.
+        let e = env();
+        let b = ScriptedBackend::new(vec![read(), Err(LlmError::Timeout)]);
+        let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+        assert_eq!(out.status, TaskStatus::Error);
+        assert_consistent(&saved(&e));
+        // Parallel calls with finish in the same batch.
+        let e = env();
+        let b = ScriptedBackend::new(vec![crate::testing::multi_tool_turn(&[
+            ("read_file", json!({"path": "src/a.txt"})),
+            ("finish", json!({"summary": "done"})),
+        ])]);
+        run_input(&e, &b, input(&e, None), limits()).await;
+        assert_consistent(&saved(&e));
+    }
+
+    /// Review fix #6: every call of the batch is answered even when `finish` ends the task.
+    #[tokio::test]
+    async fn two_finish_calls_in_one_batch_are_both_answered() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![crate::testing::multi_tool_turn(&[
+            ("finish", json!({"summary": "first"})),
+            ("finish", json!({"summary": "second"})),
+        ])]);
+        let (out, p) = run_input(&e, &b, input(&e, None), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        let msgs = saved(&e);
+        assert_consistent(&msgs);
+        let tools: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_deref().unwrap())
+            .collect();
+        assert_eq!(tools.len(), 2, "{tools:?}");
+        assert_eq!(tools[0], "finished");
+        assert!(tools[1].contains("ignored"), "{tools:?}");
+        // The ignored call is not work: only the first finish counts as a tool call.
+        assert_eq!(p.tool_calls, 1);
+    }
+
+    /// Review focus 1: a turn cut off while its tools run leaves no half-answered batch.
+    #[tokio::test]
+    async fn cancel_mid_batch_does_not_save_the_batch() {
+        let e = env();
+        let cancel = CancellationToken::new();
+        let b = ScriptedBackend::new(vec![crate::testing::multi_tool_turn(&[
+            ("read_file", json!({"path": "src/a.txt"})),
+            ("read_file", json!({"path": "src/a.txt"})),
+        ])])
+        .with_cancel_after_call(cancel.clone());
+        let out = run_task(
+            &b,
+            input(&e, None),
+            &limits(),
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+            ProgressSink::new(Progress::default()).0,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled);
+        let roles: Vec<String> = saved(&e).into_iter().map(|m| m.role).collect();
+        assert_eq!(roles, ["system", "user"]);
+    }
+
+    #[tokio::test]
+    async fn resume_appends_instruction_and_keeps_history_identical() {
+        let e = env();
+        let b1 = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (first, _) = run_input(&e, &b1, input(&e, None), l).await;
+        assert_eq!(first.status, TaskStatus::GaveUp);
+        let history = saved(&e);
+
+        let b2 = ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "done"}))]);
+        let mut inp = input(&e, None);
+        inp.resume = Some(Resume {
+            history: history.clone(),
+            instruction: "keep going".into(),
+            run: 2,
+            previous_status: TaskStatus::GaveUp,
+        });
+        let (second, _) = run_input(&e, &b2, inp, limits()).await;
+        assert_eq!(second.status, TaskStatus::Success, "{}", second.report);
+        let first_request = b2.requests()[0].clone();
+        assert_eq!(&first_request[..history.len()], &history[..]);
+        assert_eq!(first_request.len(), history.len() + 1);
+        assert_eq!(
+            first_request.last().unwrap(),
+            &ChatMessage::user("keep going")
+        );
+        // Counted from zero for this run, and labelled as a continuation.
+        assert!(
+            second
+                .report
+                .contains("run: 2 (continued; run 1 ended gave_up)"),
+            "{}",
+            second.report
+        );
+        assert!(
+            second.report.contains("1/40 tool calls"),
+            "{}",
+            second.report
+        );
+        // The saved conversation now holds both runs.
+        assert_consistent(&saved(&e));
+        assert!(saved(&e).len() > history.len());
     }
 
     fn limits() -> Limits {
@@ -936,6 +1214,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_stats_are_summed_over_turns() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+        // Three turns, each prompt 100 tokens with 90 cached.
+        assert!(
+            out.report
+                .contains("prompt computed 30 tokens (cache hit 90%)"),
+            "{}",
+            out.report
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_stats_are_omitted_when_a_turn_does_not_report() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            text_turn("thinking out loud"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+        assert!(!out.report.contains("cache hit"), "{}", out.report);
+    }
+
+    #[tokio::test]
+    async fn task_thinking_budget_reaches_backend() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let mut inp = input(&e, None);
+        inp.reasoning_effort = Some("low".into());
+        inp.thinking_budget = Some(4096);
+        run_input(&e, &b, inp, limits()).await;
+        let budgets = b.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 3);
+        assert!(budgets.iter().all(|x| *x == Some(4096)), "{budgets:?}");
+    }
+
+    #[tokio::test]
     async fn task_tool_limit_is_used() {
         let e = env();
         let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
@@ -982,6 +1298,10 @@ mod tests {
         let r = limit_reminder(0, 40, min(24), min(30)).unwrap();
         assert!(r.contains("about 6 minutes"), "{r}");
         assert_eq!(limit_reminder(0, 10, min(0), min(30)), None);
+        // No tool calls left means no further turn: nothing to remind about (and the
+        // saved conversation of a continued task should not end on a stale warning).
+        assert_eq!(limit_reminder(40, 40, min(1), min(30)), None);
+        assert_eq!(limit_reminder(40, 40, min(29), min(30)), None);
     }
 
     #[tokio::test]
@@ -1032,14 +1352,95 @@ mod tests {
         let mut l = limits();
         l.max_tool_calls = 2;
         let (out, p) = run_input(&e, &b, input(&e, Some("exit 0")), l).await;
-        assert_eq!(out.status, TaskStatus::GaveUp);
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
         assert!(
             out.report
                 .contains("passed (run after the tool-call limit)"),
             "{}",
             out.report
         );
+        assert!(out.report.contains("never called finish"), "{}", out.report);
         assert_eq!(p.verify_attempts, 1);
+    }
+
+    fn failing_verify() -> &'static str {
+        "exit 1"
+    }
+
+    #[tokio::test]
+    async fn tool_limit_verify_failed_stays_gave_up() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, _) = run_input(&e, &b, input(&e, Some(failing_verify())), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp, "{}", out.report);
+        assert!(!out.report.contains("never called finish"));
+    }
+
+    #[tokio::test]
+    async fn tool_limit_without_verify_command_stays_gave_up() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+        assert_eq!(out.status, TaskStatus::GaveUp, "{}", out.report);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_post_limit_verify_is_cancelled() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+            ),
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+        ]);
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let mut l = limits();
+        l.max_tool_calls = 2;
+        let mut inp = input(&e, Some(slow));
+        inp.max_tool_calls = 2;
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let out = run_task(
+            &b,
+            inp,
+            &l,
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+            ProgressSink::new(Progress::default()).0,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled, "{}", out.report);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]

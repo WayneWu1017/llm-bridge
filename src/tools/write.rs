@@ -101,6 +101,15 @@ mod tests {
     }
 
     #[test]
+    fn create_file_into_bridge_dir_is_refused() {
+        let (d, sb) = project();
+        let (_x, _s, rec) = recorder(&sb);
+        let err = create_file(&sb, &rec, ".llm-bridge/x.txt", "hi").unwrap_err();
+        assert!(err.to_string().contains(".llm-bridge"), "{err}");
+        assert!(!d.path().join(".llm-bridge/x.txt").exists());
+    }
+
+    #[test]
     fn edit_replaces_unique_match() {
         let (d, sb) = project();
         std::fs::write(d.path().join("src/a.rs"), "fn a() {\n    1\n}\n").unwrap();

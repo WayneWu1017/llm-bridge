@@ -2,6 +2,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
+/// llm-bridge's own folder in the project (task state, snapshots); off limits to the model.
+pub const BRIDGE_DIR: &str = ".llm-bridge";
+
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error("project root is not a git repository (no .git found)")]
@@ -10,6 +13,8 @@ pub enum SandboxError {
     Escape(String),
     #[error("paths inside .git/ are not allowed")]
     GitDir,
+    #[error("paths inside .llm-bridge/ are internal to llm-bridge and not available")]
+    BridgeDir,
     #[error("file or directory '{0}' does not exist")]
     NotFound(String),
     #[error("io error: {0}")]
@@ -90,6 +95,11 @@ impl Sandbox {
             .join("/")
     }
 
+    /// True for `<root>/.llm-bridge` itself (the folder, not a same-named one deeper down).
+    pub fn is_bridge_dir(&self, abs: &Path) -> bool {
+        self.relative(abs).eq_ignore_ascii_case(BRIDGE_DIR)
+    }
+
     /// Join onto the root and resolve `.`/`..` without touching the filesystem.
     fn lexical(&self, rel: &str) -> Result<PathBuf, SandboxError> {
         let p = Path::new(rel);
@@ -127,6 +137,10 @@ impl Sandbox {
             .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
         {
             return Err(SandboxError::GitDir);
+        }
+        let first = abs.components().nth(skip);
+        if first.is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(BRIDGE_DIR)) {
+            return Err(SandboxError::BridgeDir);
         }
         Ok(())
     }
@@ -209,6 +223,33 @@ mod tests {
             sb.resolve_new(".git/hooks/x"),
             Err(SandboxError::GitDir)
         ));
+    }
+
+    #[test]
+    fn rejects_bridge_dir() {
+        let (d, sb) = project();
+        std::fs::create_dir_all(d.path().join(".llm-bridge/tasks/x")).unwrap();
+        std::fs::write(d.path().join(".llm-bridge/tasks/x/state.json"), "{}").unwrap();
+        assert!(matches!(
+            sb.resolve(".llm-bridge/tasks/x/state.json"),
+            Err(SandboxError::BridgeDir)
+        ));
+        // Any casing is refused (Windows folders are case-insensitive). `resolve_new` is
+        // used for the upper-case spelling: on Linux `resolve` would say "not found" first.
+        for p in [".llm-bridge/new.txt", ".LLM-BRIDGE/new.txt"] {
+            assert!(
+                matches!(sb.resolve_new(p), Err(SandboxError::BridgeDir)),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_nested_bridge_named_dir() {
+        let (d, sb) = project();
+        std::fs::create_dir_all(d.path().join("sub/.llm-bridge")).unwrap();
+        std::fs::write(d.path().join("sub/.llm-bridge/a.txt"), "x").unwrap();
+        assert!(sb.resolve("sub/.llm-bridge/a.txt").is_ok());
     }
 
     #[test]

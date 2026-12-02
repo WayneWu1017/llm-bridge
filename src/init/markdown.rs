@@ -16,14 +16,15 @@ pub fn guidance() -> String {
         "- **Delegate proactively** with `delegate_task` whenever a piece of work is clear and local: adding a function, writing or extending tests, changes that follow an existing pattern, small refactors, fixing a bug with a concrete error message. Do not wait to be asked.",
         "- Write `task` with a clear definition of done, and list the files or symbols you already know in `files`.",
         "- Keep for yourself: clarifying requirements, architecture and design decisions, large cross-cutting changes, judgment calls, and the final review.",
-        "- Size each task: pass `reasoning: \"low\"` and a smaller `max_tool_calls` (e.g. 15) for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`.",
-        "- If the result says `status: running`, wait without polling: run `llm-bridge wait <task_id>` as a background command. It prints the final report when the task ends.",
+        "- Size each task: pass `reasoning: \"low\"` for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`. Set `max_tool_calls` to 15 for a change in a single file, and 30–40 (the default is 40) when several files are involved or it has to read a few files before editing.",
+        "- If the result says `status: running`, wait without polling: run `llm-bridge wait <task_id>` as a background command, from the project directory. It prints the final report when the task ends. Delegated several independent tasks? Start them all first, then wait for all of them with one command: `llm-bridge wait <id1> <id2> ...`.",
         "  - Claude Code: Bash tool with `run_in_background: true`; you are notified when it exits.",
-        "  - Antigravity: `run_command` with `WaitMsBeforeAsync: 500` and `BypassSandbox: true` (the task state lives outside the workspace), then end your turn; you are woken when it exits.",
+        "  - Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, run from the project directory, then end your turn; you are woken when it exits.",
         "  - Codex: `exec_command`, then `write_stdin` with empty `chars` and `yield_time_ms: 300000`; repeat until it exits.",
         "  - Anything else: call `await_task` with the task id.",
         "- The report is compact on purpose. Spot-check the listed files with `git diff` instead of re-reading everything.",
-        "- If the change is wrong, call `revert_task` or fix it yourself. On `verify_failed` or `gave_up`, read the error summary, then fix it or delegate again with a sharper task.",
+        "- On `gave_up` or `verify_failed`, read the report. If the diff heads the right way, call `continue_task` with the task id (add an `instruction` if it needs steering) instead of starting over: it keeps the files already changed and what the local model already read. It also works for a small follow-up after `success`.",
+        "- If the change is wrong, call `revert_task`, then fix it yourself or delegate again with a sharper task.",
     ]
     .join("\n")
 }
@@ -213,12 +214,19 @@ mod tests {
             "llm-bridge wait <task_id>",
             "run_in_background",
             "WaitMsBeforeAsync",
-            "BypassSandbox: true",
             "yield_time_ms: 300000",
             "reasoning: \"low\"",
             "max_tool_calls",
+            "llm-bridge wait <id1> <id2>",
+            "continue_task",
+            "30–40",
         ] {
             assert!(g.contains(word), "{word}");
         }
+    }
+
+    #[test]
+    fn guidance_does_not_mention_bypass_sandbox() {
+        assert!(!guidance().contains("BypassSandbox"));
     }
 }

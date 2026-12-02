@@ -99,6 +99,8 @@ pub struct ChatRequest<'a> {
     pub tools: &'a [ToolDef],
     /// Sent as `reasoning_effort` when set.
     pub reasoning_effort: Option<&'a str>,
+    /// Sent as `thinking_budget` when set.
+    pub thinking_budget: Option<u32>,
 }
 
 /// What the model is producing right now, reported once per streamed delta.
@@ -249,6 +251,9 @@ impl LlmClient {
         }
         if let Some(effort) = req.reasoning_effort {
             body["reasoning_effort"] = effort.into();
+        }
+        if let Some(budget) = req.thinking_budget {
+            body["thinking_budget"] = budget.into();
         }
         let http = self.auth(
             self.http
@@ -522,6 +527,7 @@ mod tests {
             model: "iq3_s".into(),
             api_key: String::new(),
             reasoning_effort: "medium".into(),
+            thinking_budget: 4096,
         }
     }
 
@@ -534,6 +540,7 @@ mod tests {
             messages,
             tools,
             reasoning_effort,
+            thinking_budget: None,
         }
     }
 
@@ -740,6 +747,47 @@ mod tests {
         );
         client
             .chat(req(&[ChatMessage::user("x")], &[], None), &|_| {})
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_thinking_budget_when_set() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(serde_json::json!({
+                "reasoning_effort": "low",
+                "thinking_budget": 4096
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(strata_tool_call_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = LlmClient::new(
+            &cfg(&format!("{}/v1", server.uri())),
+            Duration::from_secs(5),
+        );
+        let msgs = [ChatMessage::user("x")];
+        let mut r = req(&msgs, &[], Some("low"));
+        r.thinking_budget = Some(4096);
+        client.chat(r, &|_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn omits_thinking_budget_when_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(NoKey("thinking_budget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(strata_tool_call_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = LlmClient::new(
+            &cfg(&format!("{}/v1", server.uri())),
+            Duration::from_secs(5),
+        );
+        client
+            .chat(req(&[ChatMessage::user("x")], &[], Some("low")), &|_| {})
             .await
             .unwrap();
     }
