@@ -178,6 +178,7 @@ fn run_setup(
         targets,
         verify,
         force,
+        local: false,
     };
     let (result, verb) = if init {
         (setup::run_init(&opts), "init")

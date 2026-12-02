@@ -47,6 +47,8 @@ pub struct InitOptions {
     pub targets: Vec<Target>,
     pub verify: Option<String>,
     pub force: bool,
+    /// Keep the repo clean: guidance goes to client-local places, nothing is added to tracked files.
+    pub local: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,7 @@ enum Kind {
     AgentsMd,
     AgPlugin,
     AgMcp,
+    AgRule,
     BridgeToml,
 }
 
@@ -108,22 +111,51 @@ impl Kind {
             Kind::AgentsMd => "AGENTS.md",
             Kind::AgPlugin => ".agents/plugins/llm-bridge/plugin.json",
             Kind::AgMcp => ".agents/plugins/llm-bridge/mcp_config.json",
+            Kind::AgRule => ".agents/rules/llm-bridge.md",
             Kind::BridgeToml => ".llm-bridge.toml",
         }
     }
 }
 
-fn kinds_for(targets: &[Target]) -> Vec<Kind> {
+/// Which form of the delegation guidance a run deals with. `Shared` writes it into
+/// CLAUDE.md / AGENTS.md; `Local` keeps every tracked file untouched (a SessionStart hook,
+/// `developer_instructions`, an Antigravity rule file). `Both` is "everything we might have
+/// written", used to clean up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Shared,
+    Local,
+    Both,
+}
+
+impl Mode {
+    fn of(local: bool) -> Mode {
+        if local { Mode::Local } else { Mode::Shared }
+    }
+}
+
+fn kinds_for(targets: &[Target], mode: Mode) -> Vec<Kind> {
+    let shared = mode != Mode::Local;
+    let local = mode != Mode::Shared;
     let mut kinds = Vec::new();
     for t in targets {
-        let add: &[Kind] = match t {
-            Target::Claude => &[Kind::McpJson, Kind::ClaudeSettings, Kind::ClaudeMd],
-            Target::Codex => &[Kind::CodexToml, Kind::AgentsMd],
-            Target::Antigravity => &[Kind::AgPlugin, Kind::AgMcp, Kind::AgentsMd],
+        let mut add: Vec<Kind> = match t {
+            Target::Claude => vec![Kind::McpJson, Kind::ClaudeSettings],
+            Target::Codex => vec![Kind::CodexToml],
+            Target::Antigravity => vec![Kind::AgPlugin, Kind::AgMcp],
         };
+        if shared {
+            match t {
+                Target::Claude => add.push(Kind::ClaudeMd),
+                Target::Codex | Target::Antigravity => add.push(Kind::AgentsMd),
+            }
+        }
+        if local && *t == Target::Antigravity {
+            add.push(Kind::AgRule);
+        }
         for k in add {
-            if !kinds.contains(k) {
-                kinds.push(*k);
+            if !kinds.contains(&k) {
+                kinds.push(k);
             }
         }
     }
@@ -132,7 +164,8 @@ fn kinds_for(targets: &[Target]) -> Vec<Kind> {
 }
 
 /// Directories `uninit` may remove, deepest first, and only when empty.
-const OWNED_DIRS: [&str; 5] = [
+const OWNED_DIRS: [&str; 6] = [
+    ".agents/rules",
     ".agents/plugins/llm-bridge",
     ".agents/plugins",
     ".agents",
@@ -184,17 +217,40 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let verify = opts.verify.clone().or_else(|| detect::detect_verify(&root));
     let mut plan = Vec::new();
-    for (kind, path) in resolve_kinds(&root, kinds_for(&opts.targets))? {
+    let wanted = kinds_for(&opts.targets, Mode::of(opts.local));
+    // Everything either form could have written: what is not wanted this time is the
+    // other form's guidance, and it goes, so only one copy of the guidance is ever loaded.
+    for (kind, path) in resolve_kinds(&root, kinds_for(&opts.targets, Mode::Both))? {
         let rel = kind.rel();
         let old = read_existing(&path, rel)?;
         let o = old.as_deref();
+        if !wanted.contains(&kind) {
+            let Some(old_text) = o else { continue };
+            if still_needed(kind, &root, &opts.targets) {
+                continue;
+            }
+            let change = match remove_text(kind, old_text).map_err(|e| format!("{rel}: {e}"))? {
+                // Nothing of ours in there: not worth a line in the report.
+                Some(text) if text == old_text => continue,
+                Some(text) => Change::Write(text),
+                None => Change::Delete,
+            };
+            plan.push(Planned {
+                kind,
+                path,
+                old,
+                change,
+            });
+            continue;
+        }
         let new = match kind {
             Kind::McpJson => Some(edit_json::mcp_json_add(o)),
-            Kind::ClaudeSettings => Some(edit_json::claude_settings_add(o, false)),
+            Kind::ClaudeSettings => Some(edit_json::claude_settings_add(o, opts.local)),
             Kind::ClaudeMd | Kind::AgentsMd => Some(markdown::upsert_section(o)),
-            Kind::CodexToml => Some(edit_toml::codex_add(o, false)),
+            Kind::CodexToml => Some(edit_toml::codex_add(o, opts.local)),
             Kind::AgPlugin => Some(Ok(edit_json::antigravity_plugin_json())),
             Kind::AgMcp => Some(Ok(edit_json::antigravity_mcp_config())),
+            Kind::AgRule => Some(Ok(markdown::antigravity_rule())),
             Kind::BridgeToml => edit_toml::bridge_toml(o, verify.as_deref(), opts.force)
                 .map_err(|e| format!("{rel}: {e}"))?
                 .map(Ok),
@@ -242,13 +298,20 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
     }
 
     let files = apply(plan)?;
+    if files
+        .iter()
+        .any(|f| f.rel == Kind::AgRule.rel() && f.action == Action::Removed)
+    {
+        // Switched away from the local form: do not leave the empty folder behind.
+        let _ = std::fs::remove_dir(root.join(".agents/rules"));
+    }
     Ok(Outcome { root, files, notes })
 }
 
 pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
     let root = find_repo_root(&opts.path)?;
     let mut plan = Vec::new();
-    let kinds: Vec<Kind> = kinds_for(&opts.targets)
+    let kinds: Vec<Kind> = kinds_for(&opts.targets, Mode::Both)
         .into_iter()
         .filter(|k| !still_needed(*k, &root, &opts.targets))
         .collect();
@@ -257,17 +320,7 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
         let Some(old) = read_existing(&path, rel)? else {
             continue;
         };
-        let after = match kind {
-            Kind::McpJson => edit_json::mcp_json_remove(&old),
-            Kind::ClaudeSettings => edit_json::claude_settings_remove(&old),
-            Kind::ClaudeMd | Kind::AgentsMd => markdown::remove_section(&old),
-            Kind::CodexToml => edit_toml::codex_remove(&old),
-            Kind::AgPlugin | Kind::AgMcp => Ok(None),
-            // Delete only a file init generated; a hand-written one is the user's.
-            Kind::BridgeToml if edit_toml::bridge_toml_is_generated(&old) => Ok(None),
-            Kind::BridgeToml => Ok(Some(old.clone())),
-        }
-        .map_err(|e| format!("{rel}: {e}"))?;
+        let after = remove_text(kind, &old).map_err(|e| format!("{rel}: {e}"))?;
         let change = match after {
             Some(text) => Change::Write(text),
             None => Change::Delete,
@@ -293,6 +346,20 @@ delete it yourself when you no longer need it"
         );
     }
     Ok(Outcome { root, files, notes })
+}
+
+/// What `kind`'s file holds once init's part is taken out; `None` = nothing is left, delete it.
+fn remove_text(kind: Kind, old: &str) -> Result<Option<String>, String> {
+    match kind {
+        Kind::McpJson => edit_json::mcp_json_remove(old),
+        Kind::ClaudeSettings => edit_json::claude_settings_remove(old),
+        Kind::ClaudeMd | Kind::AgentsMd => markdown::remove_section(old),
+        Kind::CodexToml => edit_toml::codex_remove(old),
+        Kind::AgPlugin | Kind::AgMcp | Kind::AgRule => Ok(None),
+        // Delete only a file init generated; a hand-written one is the user's.
+        Kind::BridgeToml if edit_toml::bridge_toml_is_generated(old) => Ok(None),
+        Kind::BridgeToml => Ok(Some(old.to_string())),
+    }
 }
 
 /// Shared files stay while a target that is not being removed still uses them.
@@ -432,6 +499,14 @@ mod tests {
             targets: ALL_TARGETS.to_vec(),
             verify: None,
             force: false,
+            local: false,
+        }
+    }
+
+    fn local_opts(path: &Path) -> InitOptions {
+        InitOptions {
+            local: true,
+            ..opts(path)
         }
     }
 
@@ -729,5 +804,137 @@ mod tests {
             vec![Target::Antigravity]
         );
         assert!(parse_targets("x").is_err());
+    }
+
+    fn read(root: &Path, rel: &str) -> String {
+        std::fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    const LOCAL_FILES: [&str; 7] = [
+        ".mcp.json",
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".agents/plugins/llm-bridge/plugin.json",
+        ".agents/plugins/llm-bridge/mcp_config.json",
+        ".agents/rules/llm-bridge.md",
+        ".llm-bridge.toml",
+    ];
+
+    #[test]
+    fn local_init_leaves_tracked_candidates_alone() {
+        let d = repo();
+        let p = d.path();
+        std::fs::write(p.join("CLAUDE.md"), "# Mine\n").unwrap();
+        std::fs::write(p.join("AGENTS.md"), "# Agents\n").unwrap();
+        let o = run_init(&local_opts(p)).unwrap();
+        assert_eq!(read(p, "CLAUDE.md"), "# Mine\n");
+        assert_eq!(read(p, "AGENTS.md"), "# Agents\n");
+        assert!(!p.join("CLAUDE.local.md").exists());
+        assert!(read(p, ".claude/settings.local.json").contains("llm-bridge guidance"));
+        assert!(read(p, ".codex/config.toml").contains("developer_instructions"));
+        assert!(read(p, ".agents/rules/llm-bridge.md").starts_with("---\ntrigger: always_on\n"));
+        for f in LOCAL_FILES {
+            assert_eq!(action_of(&o, f), Some(Action::Created), "{f}");
+        }
+        assert_eq!(action_of(&o, "CLAUDE.md"), None);
+        assert_eq!(action_of(&o, "AGENTS.md"), None);
+    }
+
+    #[test]
+    fn local_init_twice_all_unchanged() {
+        let d = repo();
+        run_init(&local_opts(d.path())).unwrap();
+        let o = run_init(&local_opts(d.path())).unwrap();
+        for f in &o.files {
+            assert_eq!(f.action, Action::Unchanged, "{}", f.rel);
+        }
+        assert_eq!(o.files.len(), LOCAL_FILES.len());
+    }
+
+    #[test]
+    fn local_then_uninit_restores_tree() {
+        let d = repo();
+        let p = d.path();
+        let settings = serde_json::json!({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "check"}]}
+        ]}});
+        std::fs::create_dir(p.join(".claude")).unwrap();
+        std::fs::write(
+            p.join(".claude/settings.local.json"),
+            format!("{}\n", serde_json::to_string_pretty(&settings).unwrap()),
+        )
+        .unwrap();
+        std::fs::create_dir(p.join(".codex")).unwrap();
+        std::fs::write(
+            p.join(".codex/config.toml"),
+            "developer_instructions = \"mine\"\n\n[mcp_servers.other]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("CLAUDE.md"), "# Rules\r\nbe nice\r\n").unwrap();
+        let before = snapshot(p);
+        run_init(&local_opts(p)).unwrap();
+        assert_ne!(snapshot(p), before);
+        run_uninit(&opts(p)).unwrap();
+        assert_eq!(snapshot(p), before);
+    }
+
+    #[test]
+    fn local_init_then_uninit_on_fresh_repo_leaves_nothing() {
+        let d = repo();
+        run_init(&local_opts(d.path())).unwrap();
+        run_uninit(&opts(d.path())).unwrap();
+        assert!(
+            snapshot(d.path()).is_empty(),
+            "{:?}",
+            snapshot(d.path()).keys()
+        );
+    }
+
+    #[test]
+    fn switch_shared_local_shared_has_no_leftovers() {
+        let d = repo();
+        let p = d.path();
+        run_init(&opts(p)).unwrap();
+        assert!(p.join("CLAUDE.md").is_file() && p.join("AGENTS.md").is_file());
+
+        let o = run_init(&local_opts(p)).unwrap();
+        assert!(!p.join("CLAUDE.md").exists(), "only our section was in it");
+        assert!(!p.join("AGENTS.md").exists());
+        assert_eq!(action_of(&o, "CLAUDE.md"), Some(Action::Removed));
+        assert!(p.join(".agents/rules/llm-bridge.md").is_file());
+        assert!(read(p, ".claude/settings.local.json").contains("llm-bridge guidance"));
+        assert!(read(p, ".codex/config.toml").contains("developer_instructions"));
+
+        run_init(&opts(p)).unwrap();
+        assert!(!p.join(".agents/rules/llm-bridge.md").exists());
+        assert!(!p.join(".agents/rules").exists());
+        assert!(!read(p, ".claude/settings.local.json").contains("llm-bridge guidance"));
+        assert!(!read(p, ".codex/config.toml").contains("developer_instructions"));
+        for f in ["CLAUDE.md", "AGENTS.md"] {
+            assert_eq!(read(p, f).matches(markdown::START).count(), 1, "{f}");
+        }
+    }
+
+    #[test]
+    fn switching_to_local_keeps_the_users_text_in_agents_md() {
+        let d = repo();
+        let p = d.path();
+        std::fs::write(p.join("AGENTS.md"), "# Mine\n").unwrap();
+        run_init(&opts(p)).unwrap();
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
+        run_init(&local_opts(p)).unwrap();
+        assert_eq!(read(p, "AGENTS.md"), "# Mine\n");
+    }
+
+    #[test]
+    fn local_init_for_one_target_keeps_agents_md_another_target_uses() {
+        let d = repo();
+        let p = d.path();
+        run_init(&opts(p)).unwrap();
+        let mut o = local_opts(p);
+        o.targets = vec![Target::Codex];
+        run_init(&o).unwrap();
+        // Antigravity is still set up the shared way and reads AGENTS.md.
+        assert!(read(p, "AGENTS.md").contains(markdown::START));
     }
 }
