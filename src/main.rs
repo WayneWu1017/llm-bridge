@@ -51,9 +51,9 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Block until a delegated task ends, then print its report. Run it as a background
+    /// Block until delegated task(s) end, then print the report(s). Run it as a background
     /// command so the agent is woken when it finishes, instead of polling await_task.
-    /// Exit codes: 0 = task ended, 2 = unknown task id, 3 = --timeout-secs passed first.
+    /// Exit codes: 0 = all ended, 2 = an unknown task id, 3 = --timeout-secs passed first.
     Wait {
         /// Task id(s) from delegate_task. With several, waits until all of them ended.
         #[arg(required = true)]

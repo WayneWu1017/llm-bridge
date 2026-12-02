@@ -283,11 +283,15 @@ pub fn run_uninit(opts: &InitOptions) -> Result<Outcome, String> {
         // remove_dir only succeeds on an empty directory.
         let _ = std::fs::remove_dir(root.join(dir));
     }
-    Ok(Outcome {
-        root,
-        files,
-        notes: Vec::new(),
-    })
+    let mut notes = Vec::new();
+    if root.join(".llm-bridge").exists() {
+        notes.push(
+            ".llm-bridge/ holds task history (including the snapshots revert_task needs); \
+delete it yourself when you no longer need it"
+                .to_string(),
+        );
+    }
+    Ok(Outcome { root, files, notes })
 }
 
 /// Shared files stay while a target that is not being removed still uses them.
@@ -493,6 +497,28 @@ mod tests {
             assert_eq!(f.action, Action::Unchanged, "{}", f.rel);
         }
         assert_eq!(o.files.len(), ALL_FILES.len());
+    }
+
+    #[test]
+    fn uninit_notes_leftover_bridge_dir() {
+        let d = repo();
+        let p = d.path();
+        run_init(&opts(p)).unwrap();
+        std::fs::create_dir_all(p.join(".llm-bridge/tasks/t1")).unwrap();
+        let o = run_uninit(&opts(p)).unwrap();
+        let notes = o.notes.join("\n");
+        assert!(notes.contains(".llm-bridge/"), "{notes}");
+        assert!(notes.contains("revert_task"), "{notes}");
+        assert!(p.join(".llm-bridge/tasks/t1").is_dir());
+    }
+
+    #[test]
+    fn uninit_has_no_note_without_bridge_dir() {
+        let d = repo();
+        let p = d.path();
+        run_init(&opts(p)).unwrap();
+        let o = run_uninit(&opts(p)).unwrap();
+        assert!(o.notes.is_empty(), "{:?}", o.notes);
     }
 
     #[test]

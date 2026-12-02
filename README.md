@@ -30,7 +30,7 @@ cargo install --path .
 | | Windows | Linux |
 |---|---|---|
 | 全域設定 | `%APPDATA%\llm-bridge\config\config.toml` | `~/.config/llm-bridge/config.toml` |
-| 任務紀錄、快照、log | `%LOCALAPPDATA%\llm-bridge\data\` | `~/.local/share/llm-bridge/` |
+| log、任務索引 | `%LOCALAPPDATA%\llm-bridge\data\` | `~/.local/share/llm-bridge/` |
 
 全域設定的完整範例在 [`examples/config.toml`](examples/config.toml)。Linux 機器要連別台電腦上的 Strata 時，改 `base_url` 就好，例如 Tailscale 位址。
 
@@ -39,6 +39,8 @@ cargo install --path .
 ```toml
 verify = "cargo check && cargo test --quiet"
 ```
+
+**任務紀錄放在專案裡。** 每個任務的狀態、對話歷史（`continue_task` 要用）和修改前的快照（`revert_task` 要用）都在 `<專案>/.llm-bridge/tasks/<task_id>/`。這個資料夾自帶一個內容為 `*` 的 `.gitignore`，所以不會進 git，也不需要改你自己的 `.gitignore`。地端模型讀不到、也改不了它。它跟 `.llm-bridge.toml`（設定檔）是兩個不同的東西。`llm-bridge uninit` 會保留 `.llm-bridge/`，因為快照可能還用得到，不需要時自己刪掉。升級前留在全域資料目錄的舊任務仍然讀得到，但不能 `continue_task`。
 
 驗證指令的優先順序：`delegate_task` 的 `verify` 參數 → `.llm-bridge.toml` → 不驗證（報告會標示 unverified）。
 
@@ -64,7 +66,9 @@ Strata 預設會讓模型想到最長（等同 `high`），有時候光是決定
 | `low` | 6/6 | 3,100–4,400 | 40–60s |
 | `none` | 4/6 | 1,200–2,400 | 16–33s |
 
-`none` 錯得比較多，不建議使用。**升級注意：** 舊的設定檔沒有寫 `reasoning_effort` 時也會套用 `medium`。想維持舊行為就設成 `"high"`；server 不接受這個欄位時設成 `""`，就不會送出。
+`none` 錯得比較多，不建議使用。
+
+**每輪 thinking 上限。** `[llm]` 的 `thinking_budget`（預設 4096，`0` 表示不送）會在 `low` 或 `medium` 時一起送出，作用是擋住模型想到停不下來的情況：實測 `low` 有一次單題輸出 24.8k tokens、花了 437 秒。它不會送給 `high` 或 `none`，也沒有開放給雲端設定，因為只設上限、不降低 effort 時，模型照 `high` 的節奏想到一半被切斷，結果更差（6 次只有 2 次全對）。真實任務一輪的 reasoning 平均只有 500 多 tokens，這個上限平常碰不到，reasoning 佔輸出的比例主要取決於輪數。**升級注意：** 舊的設定檔沒有寫 `reasoning_effort` 時也會套用 `medium`。想維持舊行為就設成 `"high"`；server 不接受這個欄位時設成 `""`，就不會送出。
 
 請求一律以串流方式送出。Strata 的代理會切斷超過 5 分鐘的非串流請求，回傳 HTTP 502；改用串流後，長時間的回答也不受影響。`request_timeout_secs` 現在的意思是「模型多久沒送任何資料就放棄」。
 
@@ -96,8 +100,8 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
 - **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。
 - **Codex：** 要在 Codex 把這個專案設為 trusted，`.codex/config.toml` 才會生效。
 - **Claude Code：** 專案也要先被信任（在專案裡以互動模式開一次 Claude Code，接受信任對話框），`.claude/settings.local.json` 裡的允許規則才會生效。
-- **Antigravity CLI：** 實測過，在專案裡看得到 llm-bridge 的 5 個工具，專案外看不到。**Antigravity IDE** 是否也會讀 `.agents/plugins/` 還沒驗證。
-- **已經設定過的專案：** 升級 llm-bridge 後要重跑一次 `llm-bridge init`，才會更新說明段落（新的等待方式和任務分級）以及 Claude Code 的權限。
+- **Antigravity CLI：** 實測過，在專案裡看得到 llm-bridge 的工具（當時是 5 個，現在多了 `continue_task`），專案外看不到。**Antigravity IDE** 是否也會讀 `.agents/plugins/` 還沒驗證。
+- **已經設定過的專案：** 升級 llm-bridge 後要重跑一次 `llm-bridge init`，才會更新說明段落（等待方式、任務分級、`continue_task`）以及 Claude Code 的權限。
 
 ## 接上 client（全域，不建議）
 
@@ -135,6 +139,7 @@ tool_timeout_sec = 120
 | 工具 | 用途 |
 |---|---|
 | `delegate_task` | 交辦任務，參數有 `project_root`、`task`，選填 `files`、`verify`、`wait_secs`、`reasoning`（`none`/`low`/`medium`/`high`）、`max_tool_calls`、`timeout_secs`（後兩者不能超過全域上限）。45 秒內完成就直接回傳報告，否則回傳 `status: running`、task id 和目前進度 |
+| `continue_task` | 接續已經結束的任務：同一個 task id，保留已經改的檔案和地端模型讀過的內容。參數有 `task_id`，選填 `instruction`、`extra_tool_calls`、`wait_secs`。`gave_up` 或 `verify_failed` 而且方向對的時候用它，不必重做；`success` 之後想補一點東西也可以。`revert_task` 還原的是整個任務（所有次的接續） |
 | `await_task` | 繼續等一個任務，用長輪詢（最多 50 秒） |
 | `cancel_task` | 中止任務，最多等 10 秒讓它收尾，已經做的修改會保留。任務已經結束時會回傳它實際的狀態 |
 | `revert_task` | 還原任務改過的檔案。任務結束後又被別人改過的檔案會跳過，加 `force=true` 才覆蓋 |
@@ -165,7 +170,9 @@ note: parse_percent now returns Result ...
 ```
 
 - 剩下的 tool calls 或時間不多時，地端模型會收到一次提醒，要它停止探索、盡快收尾。
-- tool calls 用完時，只要有改檔，llm-bridge 仍會跑一次 verify，這時報告會寫 `(run after the tool-call limit)`。因為時間到而停止時則不跑 verify。
+- tool calls 用完時，只要有改檔，llm-bridge 仍會跑一次 verify，這時報告會寫 `(run after the tool-call limit)`。verify 通過就回報 `success`，並在 `note` 註明模型沒有自己呼叫 finish、內容可能不完整，要對照 diff 檢查；verify 沒過仍是 `gave_up`。因為時間到而停止時則不跑 verify。
+- `local model:` 那一行最後的 `prompt computed … (cache hit …%)` 是地端 GPU 實際算了多少 prompt，以及 prefix cache 的命中率。只要有任何一輪沒回報 cache 資訊就整段省略。
+- 超過 256 KiB 的檔案，`read_file` 沒給 `start_line` / `end_line` 就會拒絕，並叫模型先用 `grep` 找位置。`grep` 的命中行超過 300 字元會截斷。`node_modules` 不擋（有些框架的文件就放在裡面）。
 
 ## 等待委派結果（不輪詢）
 
@@ -174,17 +181,24 @@ note: parse_percent now returns Result ...
 | Client | 做法 | 雲端呼叫次數 |
 |---|---|---|
 | Claude Code | Bash 工具設 `run_in_background: true`，指令結束時會收到通知 | 0 次輪詢 |
-| Antigravity CLI | `run_command` 設 `WaitMsBeforeAsync: 500` 和 `BypassSandbox: true`，然後結束這一輪，指令結束時會被自動叫醒。Antigravity 的 sandbox 看不到資料目錄，所以一定要設 `BypassSandbox` | 0 次輪詢 |
+| Antigravity CLI | `run_command` 設 `WaitMsBeforeAsync: 500`（在專案目錄裡執行），然後結束這一輪，指令結束時會被自動叫醒 | 0 次輪詢 |
 | Codex CLI | 先 `exec_command`，再用 `write_stdin`（`chars` 留空、`yield_time_ms: 300000`）等待，指令一結束就會返回 | 每 5 分鐘最多 1 次 |
 | 其他 | `await_task` | 每 50 秒 1 次 |
 
 - exit code：0 表示任務已結束（不論成功或失敗，結果寫在報告裡）；2 表示找不到這個 task id；3 表示 `--timeout-secs` 先到了。
 - `llm-bridge init` 寫進 CLAUDE.md / AGENTS.md 的說明已經包含上表，雲端 agent 會自己照做。
-- `wait` 讀的是全域資料目錄。如果你只在 MCP client 的設定裡設了 `LLM_BRIDGE_DATA_DIR`，`wait` 會看不到，要讓它也拿到同一個環境變數。
+- `wait` 會從目前的工作目錄往上找 `<專案>/.llm-bridge/tasks/<task_id>/`，所以在專案裡執行就找得到，sandbox 看不到全域資料目錄也沒關係。找不到時才去查全域資料目錄的索引（如果你只在 MCP client 的設定裡設了 `LLM_BRIDGE_DATA_DIR`，要讓 `wait` 也拿到同一個環境變數）。
+- 一次委派好幾件獨立任務時，用一個指令等全部：`llm-bridge wait <id1> <id2> ...`。全部結束才返回，報告依命令列的順序印出，之間空一行；有任何 id 找不到就直接 exit 2；`--timeout-secs` 到期時 exit 3，已結束的印報告，還沒結束的印進度。同一個專案的任務本來就是排隊一個一個跑，這樣做省的是雲端被叫醒的次數，不是執行時間。
+
+## 省額度的用法建議
+
+- 規劃（brainstorming、寫計畫）做完之後，開一個乾淨的新對話再執行計畫。雲端每一輪都要重讀整段對話，context 從 180k 掉回 30–50k，每一輪的成本就少 3、4 倍。
+- 驗收靠 verify 和 `git diff --stat` 抽檢，不必把整個檔案讀進雲端 context。
+- 單一檔案的小改動給 `max_tool_calls: 15`，要動多個檔案給 30–40。撞限的任務用 `continue_task` 接著做，不要重新委派。
 
 ## 地端模型能做的事
 
-- 唯讀：`read_file`、`list_dir`、`grep`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 不能碰。
+- 唯讀：`read_file`、`list_dir`、`grep`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 和 `.llm-bridge/` 不能碰。
 - 改檔：`edit_file`（精確 search/replace，`old_text` 必須只出現一次；保留 CRLF/LF 換行）、`create_file`。
 - **不能執行任何指令。** 只有 server 依設定執行 verify 指令；逾時會殺掉整個程序樹。
 - 每個任務的工具呼叫輪數、驗證次數、總時間都有上限。不論結果如何，修改都會保留，不自動 commit。

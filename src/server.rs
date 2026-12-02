@@ -39,7 +39,8 @@ pub struct DelegateParams {
     #[serde(default)]
     pub reasoning: Option<Reasoning>,
     /// Tool-call budget for this task (default and maximum: the server's limit, 40).
-    /// Use a smaller one, e.g. 15, for small tasks so they give up early instead of wandering.
+    /// 15 for a change in one file; 30-40 when several files are involved or it has to read
+    /// a few files first. A budget that is too small only ends the task early.
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
     /// Time limit for this task in seconds (60 up to the server's limit, default 1800).
@@ -277,7 +278,7 @@ impl Bridge {
 #[tool_handler(
     router = self.tool_router,
     name = "llm-bridge",
-    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nSize it: `reasoning: \"low\"` and a smaller `max_tool_calls` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id>` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
+    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks (add a function, write tests, refactor a module). Put the definition of done in `task` and known files/symbols in `files`.\nSize it: `reasoning: \"low\"` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`. `max_tool_calls`: 15 for one file, 30-40 for several.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id> [<task_id> ...]` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nOn gave_up or verify_failed with a diff that heads the right way, call continue_task instead of starting over.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
 )]
 impl ServerHandler for Bridge {}
 
