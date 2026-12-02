@@ -19,7 +19,9 @@ pub fn grep(
         .map_err(|e| ToolError::Invalid(format!("invalid regex: {e}")))?;
     let start = sb.resolve(path.unwrap_or("."))?;
     let mut walk = ignore::WalkBuilder::new(&start);
-    walk.hidden(false).filter_entry(|e| e.file_name() != ".git");
+    let sb_filter = sb.clone();
+    walk.hidden(false)
+        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()));
     if let Some(g) = glob {
         let mut ob = ignore::overrides::OverrideBuilder::new(&start);
         ob.add(g)
@@ -128,6 +130,27 @@ mod tests {
         let out = grep(&sb, "hit", None, None).unwrap();
         assert_eq!(out.lines().filter(|l| l.starts_with("src/")).count(), 100);
         assert!(out.contains("more matches"));
+    }
+
+    #[test]
+    fn grep_skips_bridge_dir() {
+        let (d, sb) = project();
+        std::fs::create_dir_all(d.path().join(".llm-bridge/tasks")).unwrap();
+        std::fs::write(
+            d.path().join(".llm-bridge/tasks/s.json"),
+            "needle
+",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("src/a.txt"),
+            "needle
+",
+        )
+        .unwrap();
+        let out = grep(&sb, "needle", None, None).unwrap();
+        assert!(out.contains("src/a.txt"));
+        assert!(!out.contains(".llm-bridge"), "{out}");
     }
 
     #[test]

@@ -65,10 +65,11 @@ pub fn list_dir(sb: &Sandbox, path: &str) -> Result<String, ToolError> {
         return Err(ToolError::Invalid(format!("'{path}' is not a directory")));
     }
     let mut names = Vec::new();
+    let sb_filter = sb.clone();
     let walker = ignore::WalkBuilder::new(&abs)
         .max_depth(Some(1))
         .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()))
         .build();
     for entry in walker {
         let entry = entry.map_err(|e| ToolError::Invalid(e.to_string()))?;
@@ -195,6 +196,17 @@ pub(crate) mod tests {
         std::fs::write(d.path().join("src/l.txt"), b"caf\xe9\n").unwrap();
         let out = read_file(&sb, "src/l.txt", None, None).unwrap();
         assert!(out.contains("caf\u{FFFD}"));
+    }
+
+    #[test]
+    fn list_dir_hides_bridge_dir() {
+        let (d, sb) = project();
+        // No .gitignore of its own in here: the hiding must not depend on one.
+        std::fs::create_dir_all(d.path().join(".llm-bridge/tasks")).unwrap();
+        std::fs::write(d.path().join("README.md"), "x").unwrap();
+        let out = list_dir(&sb, ".").unwrap();
+        assert!(out.contains("README.md"));
+        assert!(!out.contains(".llm-bridge"), "{out}");
     }
 
     #[test]
