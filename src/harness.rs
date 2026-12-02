@@ -322,6 +322,11 @@ impl Run {
             self.stats.model_turns += 1;
             self.stats.peak_context = self.stats.peak_context.max(outcome.prompt_tokens);
             self.stats.completion_tokens += outcome.completion_tokens;
+            self.stats.prompt_tokens += outcome.prompt_tokens;
+            if let Some(cached) = outcome.cache_n {
+                self.stats.cached_tokens += cached;
+                self.stats.cache_reported_turns += 1;
+            }
             if let Some(r) = outcome.reasoning_tokens {
                 *self.stats.reasoning_tokens.get_or_insert(0) += r;
             }
@@ -937,6 +942,31 @@ mod tests {
             efforts.iter().all(|x| x.as_deref() == Some("low")),
             "{efforts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cache_stats_are_summed_over_turns() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+        // Three turns, each prompt 100 tokens with 90 cached.
+        assert!(
+            out.report
+                .contains("prompt computed 30 tokens (cache hit 90%)"),
+            "{}",
+            out.report
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_stats_are_omitted_when_a_turn_does_not_report() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            text_turn("thinking out loud"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+        assert!(!out.report.contains("cache hit"), "{}", out.report);
     }
 
     #[tokio::test]
