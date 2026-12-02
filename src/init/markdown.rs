@@ -29,6 +29,20 @@ pub fn guidance() -> String {
     .join("\n")
 }
 
+/// The whole content of `.agents/rules/llm-bridge.md`: an Antigravity rule that is always on.
+pub fn antigravity_rule() -> String {
+    format!(
+        "---
+trigger: always_on
+description: llm-bridge delegation guidance
+---
+
+{}
+",
+        guidance()
+    )
+}
+
 /// The file's line ending: CRLF if it has any, else LF.
 fn eol_of(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
@@ -228,5 +242,13 @@ mod tests {
     #[test]
     fn guidance_does_not_mention_bypass_sandbox() {
         assert!(!guidance().contains("BypassSandbox"));
+    }
+
+    #[test]
+    fn antigravity_rule_has_frontmatter_and_guidance() {
+        let rule = antigravity_rule();
+        assert!(rule.starts_with("---\ntrigger: always_on\n"), "{rule}");
+        assert!(rule.contains(&guidance()));
+        assert!(rule.ends_with('\n') && !rule.ends_with("\n\n"));
     }
 }

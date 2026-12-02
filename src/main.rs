@@ -51,6 +51,9 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Print the delegation guidance (the text `init` puts in CLAUDE.md / AGENTS.md). The
+    /// SessionStart hook that `init --local` adds for Claude Code runs this.
+    Guidance,
     /// Block until delegated task(s) end, then print the report(s). Run it as a background
     /// command so the agent is woken when it finishes, instead of polling await_task.
     /// Exit codes: 0 = all ended, 2 = an unknown task id, 3 = --timeout-secs passed first.
@@ -93,6 +96,10 @@ fn main() -> anyhow::Result<()> {
             force,
         }) => run_setup(true, path, target, verify, force),
         Some(Command::Uninit { path, target }) => run_setup(false, path, target, None, false),
+        Some(Command::Guidance) => {
+            println!("{}", setup::markdown::guidance());
+            Ok(())
+        }
         Some(Command::Wait {
             task_ids,
             timeout_secs,

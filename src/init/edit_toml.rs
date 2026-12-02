@@ -3,11 +3,14 @@
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::edit_json::SERVER;
+use super::markdown;
 
 const HEADER: &str = "# llm-bridge project settings\n";
 
-/// Ensure `.codex/config.toml` has `[mcp_servers.llm-bridge]`.
-pub fn codex_add(existing: Option<&str>) -> Result<String, String> {
+/// Ensure `.codex/config.toml` has `[mcp_servers.llm-bridge]`. With `local`, the delegation
+/// guidance also goes into `developer_instructions` (inside the usual markers, after any
+/// text the user wrote); without it, a guidance section found there is taken out.
+pub fn codex_add(existing: Option<&str>, local: bool) -> Result<String, String> {
     let mut doc = parse(existing.unwrap_or(""))?;
     let servers = doc
         .entry("mcp_servers")
@@ -34,12 +37,50 @@ pub fn codex_add(existing: Option<&str>) -> Result<String, String> {
     if !ours.contains_key("default_tools_approval_mode") {
         ours.insert("default_tools_approval_mode", value("approve"));
     }
+    if local {
+        let current = developer_instructions(&doc)?;
+        let text = markdown::upsert_section(current.as_deref())?;
+        doc.insert("developer_instructions", value(text));
+    } else {
+        strip_guidance(&mut doc)?;
+    }
     Ok(keep_eol(existing.unwrap_or(""), doc.to_string()))
+}
+
+/// The user's `developer_instructions`, `None` when unset.
+fn developer_instructions(doc: &DocumentMut) -> Result<Option<String>, String> {
+    match doc.get("developer_instructions") {
+        None => Ok(None),
+        Some(item) => item
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| "\"developer_instructions\" is not a string".to_string()),
+    }
+}
+
+/// Take our section out of `developer_instructions`; the key goes when nothing is left.
+fn strip_guidance(doc: &mut DocumentMut) -> Result<(), String> {
+    let Some(current) = developer_instructions(doc)? else {
+        return Ok(());
+    };
+    if !current.contains(markdown::START) {
+        return Ok(());
+    }
+    match markdown::remove_section(&current)? {
+        Some(rest) => {
+            doc.insert("developer_instructions", value(rest));
+        }
+        None => {
+            doc.remove("developer_instructions");
+        }
+    }
+    Ok(())
 }
 
 /// Remove our table. `None` means the file would be empty: delete it.
 pub fn codex_remove(existing: &str) -> Result<Option<String>, String> {
     let mut doc = parse(existing)?;
+    strip_guidance(&mut doc)?;
     if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_mut()) {
         servers.remove(SERVER);
         if servers.is_empty() {
@@ -120,7 +161,7 @@ mod tests {
 
     #[test]
     fn codex_add_from_nothing() {
-        let out = codex_add(None).unwrap();
+        let out = codex_add(None, false).unwrap();
         let doc: DocumentMut = out.parse().unwrap();
         assert_eq!(
             get(&doc, &["mcp_servers", "llm-bridge", "command"]).as_str(),
@@ -140,7 +181,7 @@ mod tests {
 
     #[test]
     fn codex_add_preserves_comments_and_other_tables() {
-        let out = codex_add(Some(ORIG)).unwrap();
+        let out = codex_add(Some(ORIG), false).unwrap();
         assert!(out.starts_with("# my settings\nmodel = \"o5\"\n"), "{out}");
         assert!(
             out.contains("[mcp_servers.other]\ncommand = \"x\"\n"),
@@ -151,9 +192,10 @@ mod tests {
 
     #[test]
     fn codex_add_keeps_user_timeout() {
-        let out = codex_add(Some(
-            "[mcp_servers.llm-bridge]\ncommand = \"llm-bridge\"\ntool_timeout_sec = 300\n",
-        ))
+        let out = codex_add(
+            Some("[mcp_servers.llm-bridge]\ncommand = \"llm-bridge\"\ntool_timeout_sec = 300\n"),
+            false,
+        )
         .unwrap();
         let doc: DocumentMut = out.parse().unwrap();
         assert_eq!(
@@ -164,25 +206,28 @@ mod tests {
 
     #[test]
     fn codex_add_is_idempotent() {
-        let once = codex_add(Some(ORIG)).unwrap();
-        assert_eq!(codex_add(Some(&once)).unwrap(), once);
+        let once = codex_add(Some(ORIG), false).unwrap();
+        assert_eq!(codex_add(Some(&once), false).unwrap(), once);
     }
 
     #[test]
     fn codex_remove_restores_original() {
-        let added = codex_add(Some(ORIG)).unwrap();
+        let added = codex_add(Some(ORIG), false).unwrap();
         assert_eq!(codex_remove(&added).unwrap().as_deref(), Some(ORIG));
     }
 
     #[test]
     fn codex_remove_only_ours_is_none() {
-        assert_eq!(codex_remove(&codex_add(None).unwrap()).unwrap(), None);
+        assert_eq!(
+            codex_remove(&codex_add(None, false).unwrap()).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn codex_crlf_is_preserved_and_restored() {
         let orig = "# c\r\nmodel = \"x\"\r\n";
-        let added = codex_add(Some(orig)).unwrap();
+        let added = codex_add(Some(orig), false).unwrap();
         assert_eq!(
             added.matches('\n').count(),
             added.matches("\r\n").count(),
@@ -193,9 +238,10 @@ mod tests {
 
     #[test]
     fn codex_add_keeps_user_command() {
-        let out = codex_add(Some(
-            "[mcp_servers.llm-bridge]\ncommand = \"/opt/bin/llm-bridge\"\n",
-        ))
+        let out = codex_add(
+            Some("[mcp_servers.llm-bridge]\ncommand = \"/opt/bin/llm-bridge\"\n"),
+            false,
+        )
         .unwrap();
         assert!(out.contains("/opt/bin/llm-bridge"), "{out}");
     }
@@ -203,7 +249,7 @@ mod tests {
     #[test]
     fn codex_bad_toml_is_error() {
         assert!(
-            codex_add(Some("[[["))
+            codex_add(Some("[[["), false)
                 .unwrap_err()
                 .contains("not valid TOML")
         );
@@ -253,7 +299,7 @@ mod tests {
 
     #[test]
     fn codex_add_preapproves_our_tools() {
-        let out = codex_add(None).unwrap();
+        let out = codex_add(None, false).unwrap();
         let doc: DocumentMut = out.parse().unwrap();
         assert_eq!(
             get(
@@ -268,7 +314,7 @@ mod tests {
     #[test]
     fn codex_add_keeps_user_approval_mode() {
         let orig = "[mcp_servers.llm-bridge]\ncommand = \"llm-bridge\"\ndefault_tools_approval_mode = \"prompt\"\n";
-        let out = codex_add(Some(orig)).unwrap();
+        let out = codex_add(Some(orig), false).unwrap();
         let doc: DocumentMut = out.parse().unwrap();
         assert_eq!(
             get(
@@ -278,5 +324,62 @@ mod tests {
             .as_str(),
             Some("prompt")
         );
+    }
+
+    #[test]
+    fn codex_local_adds_developer_instructions() {
+        let out = codex_add(None, true).unwrap();
+        let doc: DocumentMut = out.parse().unwrap();
+        let text = get(&doc, &["developer_instructions"]).as_str().unwrap();
+        assert!(text.contains(crate::init::markdown::START));
+        assert!(text.contains(&crate::init::markdown::guidance()));
+        let shared: DocumentMut = codex_add(None, false).unwrap().parse().unwrap();
+        assert!(shared.get("developer_instructions").is_none());
+    }
+
+    #[test]
+    fn codex_local_keeps_user_text() {
+        let orig = "developer_instructions = \"mine\"\n";
+        let local = codex_add(Some(orig), true).unwrap();
+        let doc: DocumentMut = local.parse().unwrap();
+        let text = get(&doc, &["developer_instructions"]).as_str().unwrap();
+        assert!(text.starts_with("mine"), "{text:?}");
+        assert!(text.contains(crate::init::markdown::START));
+
+        let value_of = |t: &str| {
+            let d: DocumentMut = t.parse().unwrap();
+            get(&d, &["developer_instructions"])
+                .as_str()
+                .map(String::from)
+        };
+        assert_eq!(
+            value_of(&codex_add(Some(&local), false).unwrap()).as_deref(),
+            Some("mine")
+        );
+        assert_eq!(
+            value_of(&codex_remove(&local).unwrap().unwrap()).as_deref(),
+            Some("mine")
+        );
+    }
+
+    #[test]
+    fn codex_local_twice_is_stable() {
+        let once = codex_add(Some(ORIG), true).unwrap();
+        assert_eq!(codex_add(Some(&once), true).unwrap(), once);
+    }
+
+    #[test]
+    fn codex_remove_drops_empty_developer_instructions() {
+        let local = codex_add(None, true).unwrap();
+        assert_eq!(codex_remove(&local).unwrap(), None);
+        let shared = codex_add(Some(&local), false).unwrap();
+        let doc: DocumentMut = shared.parse().unwrap();
+        assert!(doc.get("developer_instructions").is_none());
+    }
+
+    #[test]
+    fn codex_local_rejects_non_string_developer_instructions() {
+        let e = codex_add(Some("developer_instructions = 3\n"), true).unwrap_err();
+        assert!(e.contains("developer_instructions"), "{e}");
     }
 }

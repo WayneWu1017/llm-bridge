@@ -190,9 +190,9 @@ pub fn run_init(opts: &InitOptions) -> Result<Outcome, String> {
         let o = old.as_deref();
         let new = match kind {
             Kind::McpJson => Some(edit_json::mcp_json_add(o)),
-            Kind::ClaudeSettings => Some(edit_json::claude_settings_add(o)),
+            Kind::ClaudeSettings => Some(edit_json::claude_settings_add(o, false)),
             Kind::ClaudeMd | Kind::AgentsMd => Some(markdown::upsert_section(o)),
-            Kind::CodexToml => Some(edit_toml::codex_add(o)),
+            Kind::CodexToml => Some(edit_toml::codex_add(o, false)),
             Kind::AgPlugin => Some(Ok(edit_json::antigravity_plugin_json())),
             Kind::AgMcp => Some(Ok(edit_json::antigravity_mcp_config())),
             Kind::BridgeToml => edit_toml::bridge_toml(o, verify.as_deref(), opts.force)
