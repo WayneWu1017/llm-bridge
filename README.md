@@ -79,6 +79,7 @@ Strata 預設會讓模型想到最長（等同 `high`），有時候光是決定
 ```bash
 llm-bridge init                              # 設定 Claude Code、Codex、Antigravity CLI
 llm-bridge init --target claude,codex        # 只設定部分 client
+llm-bridge init --local                      # 完全不動 git：檔案全部列進 .git/info/exclude（見下）
 llm-bridge init --verify "make test"         # 指定驗證指令（預設依專案類型自動偵測）
 llm-bridge uninit                            # 移除 init 加過的所有東西
 ```
@@ -95,6 +96,15 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
 | Antigravity CLI | `.agents/plugins/llm-bridge/` | 工作區 plugin（`plugin.json` + `mcp_config.json`） |
 | 共用 | `.llm-bridge.toml` | `verify` 指令 |
 
+- **`--local`（完全乾淨）：** 個人使用、不想讓任何檔案進 PR 時用。所有 init 寫的檔案都列進 `.git/info/exclude`（只在你的 clone 有效，不碰共用的 `.gitignore`），`git status` 什麼都看不到。委派說明不再寫進 `CLAUDE.md` / `AGENTS.md`，改放各 client 的本機專用位置：
+
+  | Client | `--local` 時說明放在 |
+  |---|---|
+  | Claude Code | `.claude/settings.local.json` 的 SessionStart hook，執行 `llm-bridge guidance`（印出同一份說明）。實測被 git 忽略的 `CLAUDE.local.md` 和 `.claude/rules/` 讀不到，所以用 hook |
+  | Codex | `.codex/config.toml` 的 `developer_instructions`（既有內容保留，我們的段落用同一組標記包住） |
+  | Antigravity | `.agents/rules/llm-bridge.md`（`trigger: always_on`，整份檔案由 init 擁有） |
+
+  已經被 git 追蹤的檔案（例如專案原本就有 `.mcp.json`）exclude 擋不住，init 會警告但照常寫入。`init` 在 `--local` 和一般模式之間切換時，會自動移走另一種形式的說明，不會載入兩份；`uninit` 不需要旗標，兩種形式都清（包含 exclude 區塊）。Claude Code 的 hook 要 `llm-bridge` 在 PATH 上。
 - **主動委派：** 說明段落會告訴雲端 agent，把明確、局部的實作工作主動交給 `delegate_task`，設計和審查留給自己做。段落用 `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->` 包住，重跑 `init` 只會更新這一段。
 - **不破壞既有內容：** 既有設定裡的其他 server、TOML 註解、說明檔原本的文字都會保留。任何一個檔案解析失敗，就整個中止，一個檔案都不寫。`uninit` 後專案會回到 init 前的狀態，只有一個例外：JSON 檔如果原本不是 2 格縮排，會被重新排版。
 - **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。
