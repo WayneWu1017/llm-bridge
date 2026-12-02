@@ -119,6 +119,9 @@ struct Handle {
     state: watch::Receiver<TaskState>,
     progress: watch::Receiver<Progress>,
     cancel: CancellationToken,
+    /// Set when a newer run of the task replaces this one: its heartbeat must stop writing.
+    retired: Arc<std::sync::atomic::AtomicBool>,
+    slot: Slot,
 }
 
 /// The last state meant for disk. Every write goes through its lock, so a heartbeat
@@ -297,6 +300,20 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             .save_input(&id, &saved)
             .map_err(|e| e.to_string())?;
 
+        // Exactly one session may start run n+1, even if several try at the same moment.
+        let run = state.runs + 1;
+        if !self
+            .inner
+            .store
+            .claim_run(&id, run)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "task '{id}' is already being continued by another session"
+            ));
+        }
+        // The previous run's heartbeat must not write over the new run from here on.
+        self.retire(&id);
         let previous_status = state.status;
         state.status = TaskStatus::Queued;
         state.report = None;
@@ -304,7 +321,10 @@ continue_task existed, or was cancelled before it started); use delegate_task"
         state.pid = std::process::id();
         state.heartbeat_at = now_secs();
         state.progress = None;
-        self.inner.store.save(&state).map_err(|e| e.to_string())?;
+        if let Err(e) = self.inner.store.save(&state) {
+            self.inner.store.release_run(&id, run);
+            return Err(e.to_string());
+        }
         let input = TaskInput {
             id: id.clone(),
             project_root: root,
@@ -348,16 +368,27 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             timeout_secs: input.timeout_secs,
             ..Progress::default()
         });
-        self.inner.tasks.lock().unwrap().insert(
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let replaced = self.inner.tasks.lock().unwrap().insert(
             id,
             Handle {
                 state: rx,
                 progress: progress_rx,
                 cancel: cancel.clone(),
+                retired: retired.clone(),
+                slot: slot.clone(),
             },
         );
+        if let Some(old) = replaced {
+            old.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let inner = self.inner.clone();
-        tokio::spawn(heartbeat(inner.clone(), slot.clone(), sink.clone()));
+        tokio::spawn(heartbeat(
+            inner.clone(),
+            slot.clone(),
+            sink.clone(),
+            retired,
+        ));
         let lock = self.project_lock(&root);
         tokio::spawn(async move {
             let mut state = state;
@@ -419,6 +450,7 @@ Changes made so far are kept; use revert_task to undo them.",
 
     /// Wait up to `wait_secs` for the task to finish; returns its state either way.
     pub async fn wait(&self, id: &str, wait_secs: u64) -> Result<TaskState, String> {
+        self.forget_if_superseded(id);
         let rx = self
             .inner
             .tasks
@@ -441,6 +473,7 @@ Changes made so far are kept; use revert_task to undo them.",
     /// Cancel a task and give it up to 10s to stop. Only tasks of this process can be
     /// cancelled; a task of another live process is reported as such.
     pub async fn cancel(&self, id: &str) -> Result<CancelOutcome, String> {
+        self.forget_if_superseded(id);
         let local = self
             .inner
             .tasks
@@ -547,7 +580,41 @@ Changes made so far are kept; use revert_task to undo them.",
         }
     }
 
+    /// A finished task this session still holds, but whose run another session has
+    /// continued since: drop the handle so the disk (the newer run) is what we see.
+    fn forget_if_superseded(&self, id: &str) {
+        let finished_run = {
+            let tasks = self.inner.tasks.lock().unwrap();
+            tasks.get(id).and_then(|h| {
+                let s = h.state.borrow();
+                s.status.is_finished().then_some(s.runs)
+            })
+        };
+        let Some(run) = finished_run else { return };
+        let newer = matches!(self.inner.store.load(id), Ok(Some(d)) if d.runs > run);
+        if newer {
+            self.retire(id);
+            self.inner.tasks.lock().unwrap().remove(id);
+        }
+    }
+
+    /// Stop the previous run's heartbeat for good, waiting out a write in flight.
+    fn retire(&self, id: &str) {
+        let old = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|h| (h.retired.clone(), h.slot.clone()));
+        if let Some((retired, slot)) = old {
+            retired.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(slot.lock().unwrap());
+        }
+    }
+
     fn current_state(&self, id: &str) -> Result<TaskState, String> {
+        self.forget_if_superseded(id);
         if let Some(h) = self.inner.tasks.lock().unwrap().get(id) {
             return Ok(h.state.borrow().clone());
         }
@@ -606,10 +673,19 @@ impl Inner {
 /// Rewrite an unfinished task's state every `inner.heartbeat`, with its progress, so
 /// other processes can tell it is alive. Once the task has ended it only retries a
 /// final state whose save failed, then stops.
-async fn heartbeat(inner: Arc<Inner>, slot: Slot, sink: ProgressSink) {
+async fn heartbeat(
+    inner: Arc<Inner>,
+    slot: Slot,
+    sink: ProgressSink,
+    retired: Arc<std::sync::atomic::AtomicBool>,
+) {
     loop {
         tokio::time::sleep(inner.heartbeat).await;
         let mut stored = slot.lock().unwrap();
+        // A newer run of the same task owns the state file now.
+        if retired.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let finished = stored.state.status.is_finished();
         if finished && stored.saved {
             return;
@@ -1290,11 +1366,101 @@ mod tests {
             saved: false,
         }));
         let (sink, _rx) = ProgressSink::new(Progress::default());
-        tokio::spawn(heartbeat(mgr.inner.clone(), slot.clone(), sink));
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(heartbeat(mgr.inner.clone(), slot.clone(), sink, retired));
         tokio::time::sleep(Duration::from_millis(300)).await;
         let disk = e.store.load("u1").unwrap().expect("final state written");
         assert_eq!(disk.status, TaskStatus::Success);
         assert!(slot.lock().unwrap().saved);
+    }
+
+    /// Review fix #5: once a task is continued, the previous run's heartbeat must stop
+    /// retrying its old final state over the new one.
+    #[tokio::test]
+    async fn superseded_heartbeat_does_not_overwrite_the_new_run() {
+        let mut e = env(Arc::new(ScriptedBackend::new(vec![])));
+        e.mgr = e.mgr.with_heartbeat(Duration::from_millis(50));
+        let p = git_project();
+        let base = TaskState {
+            id: "u2".into(),
+            project_root: p.path().into(),
+            task: "x".into(),
+            status: TaskStatus::Success,
+            report: Some("old report".into()),
+            pid: std::process::id(),
+            created_at: 0,
+            heartbeat_at: now_secs(),
+            progress: None,
+            runs: 1,
+        };
+        let slot: Slot = Arc::new(Mutex::new(Persisted {
+            state: base.clone(),
+            saved: false,
+        }));
+        let (sink, _rx) = ProgressSink::new(Progress::default());
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(heartbeat(e.mgr.inner.clone(), slot, sink, retired.clone()));
+        // The task is continued: run 2 is on disk, and the old run is retired.
+        retired.store(true, std::sync::atomic::Ordering::SeqCst);
+        e.store
+            .save(&TaskState {
+                status: TaskStatus::Running,
+                report: None,
+                runs: 2,
+                ..base
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let disk = e.store.load("u2").unwrap().unwrap();
+        assert_eq!((disk.runs, disk.status), (2, TaskStatus::Running));
+        assert!(disk.report.is_none());
+    }
+
+    /// Review fix #2: this session still holds the finished handle of a task that
+    /// another session has since continued; the disk is the truth.
+    #[tokio::test]
+    async fn stale_finished_handle_defers_to_a_newer_run_on_disk() {
+        let e = env(Arc::new(ScriptedBackend::new(edit_and_finish())));
+        let p = git_project();
+        let id = e.mgr.delegate(req(p.path())).await.unwrap();
+        assert_eq!(
+            e.mgr.wait(&id, 5).await.unwrap().status,
+            TaskStatus::Success
+        );
+        // Another process continues it: run 2 is now live on disk.
+        let mut disk = e.store.load(&id).unwrap().unwrap();
+        disk.runs = 2;
+        disk.status = TaskStatus::Running;
+        disk.report = None;
+        disk.heartbeat_at = now_secs();
+        disk.pid = std::process::id() + 1;
+        e.store.save(&disk).unwrap();
+
+        let err = e.mgr.revert(&id, false).unwrap_err();
+        assert!(err.contains("still"), "{err}");
+        let err = e.mgr.continue_task(cont(&id, None)).await.unwrap_err();
+        assert!(err.contains("still"), "{err}");
+        let s = e.mgr.wait(&id, 0).await.unwrap();
+        assert_eq!(s.status, TaskStatus::Running);
+        assert!(matches!(
+            e.mgr.cancel(&id).await.unwrap(),
+            CancelOutcome::OtherSession
+        ));
+    }
+
+    #[tokio::test]
+    async fn continue_is_refused_when_another_session_claimed_the_run() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![tool_turn(
+            "read_file",
+            json!({"path": "src/a.txt"}),
+        )])));
+        let p = git_project();
+        let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+        // Another session got to run 2 first.
+        assert!(e.store.claim_run(&id, 2).unwrap());
+        let err = e.mgr.continue_task(cont(&id, None)).await.unwrap_err();
+        assert!(err.contains("already being continued"), "{err}");
     }
 
     /// Review fix #2: a heartbeat that resumes (e.g. after sleep) keeps the task alive.

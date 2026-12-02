@@ -272,6 +272,30 @@ impl TaskStore {
         }
     }
 
+    /// Claim the right to start run `run` of the task: true for exactly one caller, even
+    /// across processes (an exclusive file create).
+    pub fn claim_run(&self, id: &str, run: u32) -> io::Result<bool> {
+        let Some(dir) = self.locate(id) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown task"));
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("run-{run}.claim")))
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Give a claim back (the run could not be started after all).
+    pub fn release_run(&self, id: &str, run: u32) {
+        if let Some(dir) = self.locate(id) {
+            let _ = std::fs::remove_file(dir.join(format!("run-{run}.claim")));
+        }
+    }
+
     /// Append `msgs` to the task's conversation (`messages.jsonl`, one message per line).
     pub fn append_messages(&self, id: &str, msgs: &[ChatMessage]) -> io::Result<()> {
         use std::io::Write;
@@ -696,6 +720,17 @@ mod tests {
         // A fresh heartbeat is never dead.
         moved.heartbeat_at = now;
         assert!(!slow.dead(&moved, now));
+    }
+
+    #[test]
+    fn claim_run_is_exclusive_and_can_be_released() {
+        let (_d, p, store) = setup();
+        store.save(&state("c1", p.path())).unwrap();
+        assert!(store.claim_run("c1", 2).unwrap());
+        assert!(!store.claim_run("c1", 2).unwrap());
+        assert!(store.claim_run("c1", 3).unwrap());
+        store.release_run("c1", 2);
+        assert!(store.claim_run("c1", 2).unwrap());
     }
 
     #[test]
