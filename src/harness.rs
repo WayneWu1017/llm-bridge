@@ -391,6 +391,15 @@ impl Run {
                 .filter(|c| c.function.name != "finish")
                 .chain(calls.iter().filter(|c| c.function.name == "finish"));
             for call in ordered {
+                if finished.is_some() {
+                    // A second `finish` in the same batch: answer it, so the saved
+                    // conversation has a result for every call, but do no work.
+                    messages.push(ChatMessage::tool_result(
+                        &call.id,
+                        "ignored: the task already finished",
+                    ));
+                    continue;
+                }
                 self.stats.tool_calls += 1;
                 let n = self.stats.tool_calls;
                 self.progress.update(|p| p.tool_calls = n);
@@ -423,9 +432,6 @@ impl Run {
                     "result": result.chars().take(500).collect::<String>(),
                 }));
                 messages.push(ChatMessage::tool_result(&call.id, result));
-                if finished.is_some() {
-                    break;
-                }
             }
             if finished.is_none() && !self.reminded {
                 let tip = limit_reminder(
@@ -769,6 +775,30 @@ mod tests {
         ])]);
         run_input(&e, &b, input(&e, None), limits()).await;
         assert_consistent(&saved(&e));
+    }
+
+    /// Review fix #6: every call of the batch is answered even when `finish` ends the task.
+    #[tokio::test]
+    async fn two_finish_calls_in_one_batch_are_both_answered() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![crate::testing::multi_tool_turn(&[
+            ("finish", json!({"summary": "first"})),
+            ("finish", json!({"summary": "second"})),
+        ])]);
+        let (out, p) = run_input(&e, &b, input(&e, None), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success);
+        let msgs = saved(&e);
+        assert_consistent(&msgs);
+        let tools: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_deref().unwrap())
+            .collect();
+        assert_eq!(tools.len(), 2, "{tools:?}");
+        assert_eq!(tools[0], "finished");
+        assert!(tools[1].contains("ignored"), "{tools:?}");
+        // The ignored call is not work: only the first finish counts as a tool call.
+        assert_eq!(p.tool_calls, 1);
     }
 
     /// Review focus 1: a turn cut off while its tools run leaves no half-answered batch.
