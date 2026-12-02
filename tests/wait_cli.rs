@@ -169,3 +169,100 @@ fn wait_finds_state_in_project_from_subdir() {
         )
     );
 }
+
+fn report_for(id: &str) -> String {
+    format!("task: {id}\nstatus: success")
+}
+
+#[test]
+fn wait_many_returns_after_all_finish() {
+    let d = tempfile::tempdir().unwrap();
+    write_state(d.path(), "a1", "running", None, now());
+    write_state(d.path(), "b1", "running", None, now());
+    let child = wait_cmd(d.path(), &["a1", "b1"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // b ends first; the command must still wait for a.
+    write_state(d.path(), "b1", "success", Some(&report_for("b1")), now());
+    std::thread::sleep(Duration::from_millis(300));
+    write_state(d.path(), "a1", "success", Some(&report_for("a1")), now());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // Reports come in the order of the command line, one blank line apart.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n\n{}\n", report_for("a1"), report_for("b1"))
+    );
+}
+
+#[test]
+fn wait_many_unknown_id_exits_2_without_waiting() {
+    let d = tempfile::tempdir().unwrap();
+    write_state(d.path(), "ok1", "running", None, now() + 3600);
+    let out = wait_cmd(d.path(), &["ok1", "nope1", "nope2"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("nope1") && stderr.contains("nope2"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn wait_many_timeout_exits_3() {
+    let d = tempfile::tempdir().unwrap();
+    write_state(
+        d.path(),
+        "done1",
+        "success",
+        Some(&report_for("done1")),
+        now(),
+    );
+    write_state(d.path(), "busy1", "running", None, now() + 3600);
+    let out = wait_cmd(d.path(), &["done1", "busy1", "--timeout-secs", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&report_for("done1")), "{stdout}");
+    assert!(stdout.contains("task: busy1\nstatus: running"), "{stdout}");
+}
+
+#[test]
+fn wait_many_dedups_ids() {
+    let d = tempfile::tempdir().unwrap();
+    write_state(d.path(), "d1", "success", Some(&report_for("d1")), now());
+    let out = wait_cmd(d.path(), &["d1", "d1"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n", report_for("d1"))
+    );
+}
+
+#[test]
+fn wait_many_interrupts_only_the_stale_one() {
+    let d = tempfile::tempdir().unwrap();
+    write_state(d.path(), "dead1", "running", None, now() - 120);
+    write_state(d.path(), "live1", "running", None, now());
+    let child = wait_cmd(d.path(), &["dead1", "live1"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    write_state(
+        d.path(),
+        "live1",
+        "success",
+        Some(&report_for("live1")),
+        now(),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("task: dead1\nstatus: interrupted"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&report_for("live1")), "{stdout}");
+    assert!(stdout.find("dead1").unwrap() < stdout.find("live1").unwrap());
+}

@@ -8,7 +8,7 @@ use llm_bridge::manager::TaskManager;
 use llm_bridge::progress::state_text;
 use llm_bridge::server::Bridge;
 use llm_bridge::store::{STALE_CONFIRM_SECS, TaskStore, now_secs};
-use llm_bridge::wait::{WaitEnd, wait_on_disk};
+use llm_bridge::wait::wait_all_on_disk;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -55,8 +55,9 @@ enum Command {
     /// command so the agent is woken when it finishes, instead of polling await_task.
     /// Exit codes: 0 = task ended, 2 = unknown task id, 3 = --timeout-secs passed first.
     Wait {
-        /// Task id from delegate_task.
-        task_id: String,
+        /// Task id(s) from delegate_task. With several, waits until all of them ended.
+        #[arg(required = true)]
+        task_ids: Vec<String>,
         /// Give up after this many seconds (default: wait as long as it takes).
         #[arg(long)]
         timeout_secs: Option<u64>,
@@ -93,16 +94,23 @@ fn main() -> anyhow::Result<()> {
         }) => run_setup(true, path, target, verify, force),
         Some(Command::Uninit { path, target }) => run_setup(false, path, target, None, false),
         Some(Command::Wait {
-            task_id,
+            task_ids,
             timeout_secs,
-        }) => run_wait(&task_id, timeout_secs),
+        }) => run_wait(task_ids, timeout_secs),
     }
 }
 
-fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
+fn run_wait(task_ids: Vec<String>, timeout_secs: Option<u64>) -> anyhow::Result<()> {
     let data_dir = config::data_dir();
     // The task state is kept in the project, so look upward from where we run first.
     let store = TaskStore::new(&data_dir)?.with_search_from(&std::env::current_dir()?);
+    // The same id given twice is waited for (and printed) once.
+    let mut ids: Vec<String> = Vec::new();
+    for id in task_ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     // Test hooks only: poll faster than 2s, confirm a dead task sooner than 20s.
     let poll_ms = std::env::var("LLM_BRIDGE_WAIT_POLL_MS")
         .ok()
@@ -112,31 +120,31 @@ fn run_wait(task_id: &str, timeout_secs: Option<u64>) -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(STALE_CONFIRM_SECS * 1000);
-    let end = wait_on_disk(
+    let end = wait_all_on_disk(
         &store,
-        task_id,
+        &ids,
         Duration::from_millis(poll_ms),
         timeout_secs.map(Duration::from_secs),
         Duration::from_millis(confirm_ms),
     );
     match end {
-        Ok(WaitEnd::Finished(state)) => {
-            println!("{}", state_text(&state, now_secs()));
+        Ok(all) => {
+            let now = now_secs();
+            let texts: Vec<String> = all.states.iter().map(|s| state_text(s, now)).collect();
+            println!("{}", texts.join("\n\n"));
+            if all.timed_out {
+                std::process::exit(3);
+            }
             Ok(())
         }
-        Ok(WaitEnd::TimedOut(state)) => {
-            println!("{}", state_text(&state, now_secs()));
-            std::process::exit(3);
-        }
         Err(e) => {
-            let places: Vec<String> = store
-                .searched_places(task_id)
+            let places: Vec<String> = ids
                 .iter()
+                .flat_map(|id| store.searched_places(id))
                 .map(|p| format!("  {}", p.display()))
                 .collect();
             eprintln!(
-                "llm-bridge wait: {e}\nLooked in:\n{}\nRun this from the project directory (the task state lives in \
-<project>/.llm-bridge/). If it still cannot see these folders, an agent sandbox may be hiding them.",
+                "llm-bridge wait: {e}\nLooked in:\n{}\nRun this from the project directory (the task state lives in <project>/.llm-bridge/). If it still cannot see these folders, an agent sandbox may be hiding them.",
                 places.join("\n")
             );
             std::process::exit(2);
