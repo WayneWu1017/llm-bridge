@@ -28,8 +28,8 @@
 
 ## 歷次實測報告
 
-| 日期 | 版本 | 技術棧（報告連結） | 機台 | 通過率 | 一句話摘要 |
-| --- | --- | --- | --- | --- | --- |
-| 2026-12-03 | `Old` | [Python / Flutter / Go 跨端應用](2026-12-03-old-python-flutter-go.md) | `win-5060ti` | `1/3` | 產出約 `1,200` 行（移轉約 `18.0k` tok），等待輪詢與接手抵銷淨省 |
-| 2026-12-03 | `Old` | [Next.js / TypeScript 全端網頁](2026-12-03-old-nextjs-typescript.md) | `win-5060ti` | `3/7` | 產出 `1,300+` 行（移轉約 `19.5k` tok，純委派淨省約 `11.5k`），受撞限與接手影響 |
-| 2026-12-03 | `v0.1.1` | [Rust / Tauri / Svelte 桌面應用](2026-12-03-v0.1.1-rust-tauri-svelte.md) | `win-5060ti` | `3/3` | 產出 `+767` 行（移轉約 `11.5k` tok），前端極快但 Rust 推理耗時近 20 分鐘 |
+| 日期 | 版本 | 技術棧（報告連結） | 雲端 | 推論機 | 通過率 | 一句話摘要 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-03 | `Old` | [Python / Flutter / Go 跨端應用](2026-12-03-old-python-flutter-go.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` | `1/3` | 產出約 `1,200` 行（移轉約 `18.0k` tok），等待輪詢與接手抵銷淨省 |
+| 2026-12-03 | `Old` | [Next.js / TypeScript 全端網頁](2026-12-03-old-nextjs-typescript.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` | `3/7` | 產出 `1,300+` 行（移轉約 `19.5k` tok，純委派淨省約 `11.5k`），受撞限與接手影響 |
+| 2026-12-03 | `v0.1.1` | [Rust / Tauri / Svelte 桌面應用](2026-12-03-v0.1.1-rust-tauri-svelte.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` | `3/3` | 產出 `+767` 行（移轉約 `11.5k` tok），前端極快但 Rust 推理耗時近 20 分鐘 |

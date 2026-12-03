@@ -7,7 +7,8 @@
 - **llm-bridge 版本**：`Old`（建立於版本號制度前）
 - **測試日期**：`未記錄`
 - **技能樹／技術棧**：Next.js / TypeScript 全端網頁
-- **機台環境**：`win-5060ti`
+- **雲端環境**：Antigravity / Gemini 4 Hydrogen (High)
+- **推論機**：`win-5060ti`
 - **模型設定**：Strata `Qwen3.8-Flash-Next IQ3_S`（`iq3_s`，`reasoning: low`）
 
 ## 1. 任務執行與地端數據
