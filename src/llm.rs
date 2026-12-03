@@ -528,6 +528,7 @@ mod tests {
             api_key: String::new(),
             reasoning_effort: "medium".into(),
             thinking_budget: 4096,
+            ..LlmConfig::default()
         }
     }
 
