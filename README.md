@@ -19,13 +19,13 @@
 
 **1. 安裝**：下載預編譯的執行檔，放進 `~/.cargo/bin`（Windows 是 `%USERPROFILE%\.cargo\bin`）並加到 PATH。
 
+### Linux
 ```bash
-# Linux
 curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.sh | sh
 ```
 
+### Windows（PowerShell）
 ```powershell
-# Windows（PowerShell）
 irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex
 ```
 
@@ -33,6 +33,18 @@ irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridg
 
 ```bash
 llm-bridge config
+```
+
+**找不到 `llm-bridge`？** 安裝腳本只改系統記錄的 PATH，已經開著的視窗不會更新。Windows Terminal 或 VS Code 開「新分頁」也不夠，要把整個程式關掉再開。不想重開的話，在目前的視窗執行：
+
+```powershell
+# Windows（PowerShell）
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+```
+
+```bash
+# Linux
+. "$HOME/.cargo/env"
 ```
 
 - **更新：** 重跑第 1 步的安裝指令，或執行 `llm-bridge-update`。
