@@ -19,7 +19,7 @@
 
 ```bash
 # Linux
-curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.sh | sh && llm-bridge config
+curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.sh | sh && "${CARGO_HOME:-$HOME/.cargo}/bin/llm-bridge" config
 ```
 
 ```powershell
@@ -27,7 +27,7 @@ curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/ll
 irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex; & "$env:USERPROFILE\.cargo\bin\llm-bridge.exe" config
 ```
 
-Windows 的指令用完整路徑，是因為剛加進 PATH 的路徑要開新的終端機才生效。
+兩個平台的指令都用完整路徑呼叫 `config`，是因為安裝腳本只會修改之後開啟的終端機的 PATH（Linux 是寫進 `~/.profile`）。這個終端機要直接打 `llm-bridge`，得先開新的終端機。
 
 - **更新：** 重跑同一行安裝指令，或執行 `llm-bridge-update`。
 - **開發者：** 需要 Rust stable（Windows 要有 MSVC Build Tools），在 clone 下來的 repo 裡 `cargo install --path .`。

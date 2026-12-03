@@ -15,6 +15,7 @@ grep-searcher = "0.1.18"
 ignore = "0.4.35"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 rmcp = { version = "3.12.0", features = ["server", "client", "macros", "schemars", "transport-io", "transport-child-process"] }
+rpassword = "7.5.5"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }

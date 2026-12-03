@@ -20,6 +20,7 @@ pub fn prompt_edits(
     current: &LlmConfig,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
+    read_secret: &mut dyn FnMut(&str) -> std::io::Result<String>,
 ) -> std::io::Result<LlmEdits> {
     let mut edits = LlmEdits::default();
     let question = format!(
@@ -41,7 +42,10 @@ pub fn prompt_edits(
     } else {
         "已設定"
     };
-    edits.api_key = ask(input, out, &format!("API key（不顯示內容）[{key_state}]: "))?;
+    // The key is typed without terminal echo, so it never lands in the scrollback.
+    let typed = read_secret(&format!("API key（輸入時不會顯示）[{key_state}]: "))?;
+    let typed = typed.trim();
+    edits.api_key = (!typed.is_empty()).then(|| typed.to_string());
     Ok(edits)
 }
 
@@ -91,6 +95,14 @@ pub async fn check_connection(cfg: &LlmConfig) -> Result<Vec<String>, String> {
     })
 }
 
+/// Read one answer without echoing it; the end of input counts as an empty answer.
+fn hidden_prompt(question: &str) -> std::io::Result<String> {
+    match rpassword::prompt_password(question) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(String::new()),
+        other => other,
+    }
+}
+
 const USAGE: &str = "llm-bridge config: 沒有給任何值，而且這裡不是終端機，沒辦法問問題。
 用法：
   llm-bridge config                      在終端機裡依序問 base_url、model、api key
@@ -119,7 +131,7 @@ pub async fn run(
     let edits = if !args.edits.is_empty() {
         args.edits
     } else if args.interactive {
-        prompt_edits(&current.llm, input, out)?
+        prompt_edits(&current.llm, input, out, &mut hidden_prompt)?
     } else {
         eprintln!("{USAGE}");
         return Ok(1);
@@ -172,21 +184,36 @@ mod tests {
         }
     }
 
-    fn prompt(current: &LlmConfig, typed: &str) -> (LlmEdits, String) {
+    /// `typed` answers base_url and model; `secret` is what the hidden key prompt returns.
+    fn prompt(current: &LlmConfig, typed: &str, secret: &str) -> (LlmEdits, String) {
         let mut out = Vec::new();
-        let edits = prompt_edits(current, &mut typed.as_bytes(), &mut out).unwrap();
+        let mut read_secret = |_: &str| Ok(secret.to_string());
+        let edits =
+            prompt_edits(current, &mut typed.as_bytes(), &mut out, &mut read_secret).unwrap();
         (edits, String::from_utf8(out).unwrap())
     }
 
     #[test]
     fn prompt_enter_keeps_everything() {
-        let (edits, _) = prompt(&cfg(""), "\n\n\n");
+        let (edits, _) = prompt(
+            &cfg(""),
+            "
+
+",
+            "",
+        );
         assert_eq!(edits, LlmEdits::default());
     }
 
     #[test]
     fn prompt_takes_typed_values_trimmed() {
-        let (edits, _) = prompt(&cfg(""), "  http://h:1/v1 \nm2\nsecret\n");
+        let (edits, _) = prompt(
+            &cfg(""),
+            "  http://h:1/v1 
+m2
+",
+            " secret ",
+        );
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert_eq!(edits.model.as_deref(), Some("m2"));
         assert_eq!(edits.api_key.as_deref(), Some("secret"));
@@ -194,7 +221,12 @@ mod tests {
 
     #[test]
     fn prompt_eof_keeps_the_rest() {
-        let (edits, _) = prompt(&cfg(""), "http://h:1/v1\n");
+        let (edits, _) = prompt(
+            &cfg(""),
+            "http://h:1/v1
+",
+            "",
+        );
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert_eq!(edits.model, None);
         assert_eq!(edits.api_key, None);
@@ -202,14 +234,64 @@ mod tests {
 
     #[test]
     fn prompt_never_prints_the_key() {
-        let (_, out) = prompt(&cfg("TOPSECRET"), "\n\n\n");
-        assert!(out.contains("已設定"), "{out}");
+        let mut out = Vec::new();
+        let mut asked = Vec::new();
+        let mut read_secret = |q: &str| {
+            asked.push(q.to_string());
+            Ok(String::new())
+        };
+        prompt_edits(
+            &cfg("TOPSECRET"),
+            &mut "
+
+"
+            .as_bytes(),
+            &mut out,
+            &mut read_secret,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(asked[0].contains("已設定"), "{asked:?}");
         assert!(!out.contains("TOPSECRET"), "{out}");
+        assert!(!asked[0].contains("TOPSECRET"), "{asked:?}");
+    }
+
+    #[test]
+    fn prompt_reads_the_key_without_echo() {
+        // The key must come from the hidden reader, and the label must say it is hidden.
+        let mut out = Vec::new();
+        let mut asked = Vec::new();
+        let mut read_secret = |q: &str| {
+            asked.push(q.to_string());
+            Ok("s3cret".to_string())
+        };
+        let edits = prompt_edits(
+            &cfg(""),
+            &mut "
+
+"
+            .as_bytes(),
+            &mut out,
+            &mut read_secret,
+        )
+        .unwrap();
+        assert_eq!(edits.api_key.as_deref(), Some("s3cret"));
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("API key"), "{asked:?}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("s3cret"), "{out}");
     }
 
     #[test]
     fn prompt_asks_again_after_a_bad_base_url() {
-        let (edits, out) = prompt(&cfg(""), "nope\nhttp://h:1/v1\n\n\n");
+        let (edits, out) = prompt(
+            &cfg(""),
+            "nope
+http://h:1/v1
+
+",
+            "",
+        );
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert!(out.contains("http://"), "{out}");
     }

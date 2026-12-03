@@ -1,7 +1,7 @@
 //! Pure editor for the `[llm]` keys `llm-bridge config` manages. Comments, other sections
 //! and the file's line endings are kept.
 
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::init::edit_toml::{keep_eol, parse};
 
@@ -43,7 +43,7 @@ pub fn apply_llm_edits(existing: Option<&str>, edits: &LlmEdits) -> Result<Strin
     let table = doc
         .entry("llm")
         .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_mut()
+        .as_table_like_mut()
         .ok_or("\"llm\" is not a table")?;
     if let Some(v) = &base_url {
         set_str(table, "base_url", v);
@@ -58,7 +58,7 @@ pub fn apply_llm_edits(existing: Option<&str>, edits: &LlmEdits) -> Result<Strin
 }
 
 /// Set a string key; an existing value keeps its surrounding whitespace and comment.
-fn set_str(table: &mut Table, key: &str, text: &str) {
+fn set_str(table: &mut dyn TableLike, key: &str, text: &str) {
     let mut new = toml_edit::Value::from(text);
     if let Some(Item::Value(old)) = table.get(key) {
         *new.decor_mut() = old.decor().clone();
@@ -124,6 +124,30 @@ mod tests {
     #[test]
     fn llm_not_a_table_is_an_error() {
         let err = apply_llm_edits(Some("llm = 3\n"), &edits(None, Some("m"), None)).unwrap_err();
+        assert!(err.contains("llm"), "{err}");
+    }
+
+    #[test]
+    fn inline_table_llm_gets_the_key() {
+        let existing = "llm = { model = \"x\" }
+";
+        let out = apply_llm_edits(Some(existing), &edits(Some("http://h/v1"), None, None)).unwrap();
+        let doc: DocumentMut = out.parse().unwrap();
+        assert_eq!(doc["llm"]["base_url"].as_str(), Some("http://h/v1"));
+        assert_eq!(doc["llm"]["model"].as_str(), Some("x"));
+    }
+
+    #[test]
+    fn array_of_tables_llm_is_an_error() {
+        let err = apply_llm_edits(
+            Some(
+                "[[llm]]
+model = \"x\"
+",
+            ),
+            &edits(None, Some("m"), None),
+        )
+        .unwrap_err();
         assert!(err.contains("llm"), "{err}");
     }
 
