@@ -360,3 +360,86 @@ fn config_never_writes_the_override_keys() {
         assert!(!after.contains(key), "{key} in {after}");
     }
 }
+
+#[test]
+fn usage_text_lists_the_current_question_order() {
+    let (_d, cfg) = tmp();
+    let stderr = text(&run(&cfg, &["config"])).1;
+    assert!(
+        stderr.contains("server 類型、base_url、api key、model"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn other_without_base_url_says_how_to_give_one() {
+    let (_d, cfg) = tmp();
+    let stderr = text(&run(&cfg, &["config", "--server", "other"])).1;
+    assert!(
+        stderr.contains("--base-url") && stderr.contains("互動"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn the_model_list_after_saving_is_capped() {
+    let server = MockServer::start().await;
+    let data: Vec<_> = (0..25)
+        .map(|i| serde_json::json!({"id": format!("model-{i:02}"), "object": "model"}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"object": "list", "data": data})),
+        )
+        .mount(&server)
+        .await;
+    let (_d, cfg) = tmp();
+    let url = format!("{}/v1", server.uri());
+    let out = tokio::task::spawn_blocking(move || run(&cfg, &["config", "--base-url", &url]))
+        .await
+        .unwrap();
+    let stdout = text(&out).0;
+    assert!(stdout.contains("model-19"), "{stdout}");
+    assert!(!stdout.contains("model-20"), "{stdout}");
+    assert!(stdout.contains("25"), "{stdout}");
+}
+
+#[test]
+fn an_invalid_server_in_the_file_can_be_repaired_with_the_server_flag() {
+    let (_d, cfg) = tmp();
+    write_cfg(
+        &cfg,
+        "# mine\n[llm]\nserver = \"Ollama\"\nbase_url = \"http://10.0.0.5:11434/v1\"\nmodel = \"x\"\n",
+    );
+    let out = run(&cfg, &["config", "--server", "ollama"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("server = \"ollama\""), "{after}");
+    assert!(
+        after.contains("# mine") && after.contains("model = \"x\""),
+        "{after}"
+    );
+    // The old type is unknown, so the custom address is not replaced by a default.
+    assert!(after.contains("http://10.0.0.5:11434/v1"), "{after}");
+    assert!(
+        text(&run(&cfg, &["config", "--show"]))
+            .0
+            .contains("server: ollama")
+    );
+}
+
+#[test]
+fn an_invalid_server_is_not_repaired_by_other_edits() {
+    let (_d, cfg) = tmp();
+    let body = "[llm]\nserver = \"Ollama\"\n";
+    write_cfg(&cfg, body);
+    for args in [vec!["config", "--model", "m"], vec!["config", "--show"]] {
+        let out = run(&cfg, &args);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {stdout}\n{stderr}");
+        assert!(stderr.contains("llamacpp"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), body);
+    }
+}
