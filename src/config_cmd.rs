@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::config::{Config, LlmConfig, config_path};
 use crate::config_edit::{LlmEdits, apply_llm_edits, validate_base_url};
-use crate::llm::LlmClient;
+use crate::llm::{LlmClient, LlmError};
 
 pub struct ConfigArgs {
     pub edits: LlmEdits,
@@ -15,7 +15,8 @@ pub struct ConfigArgs {
     pub interactive: bool,
 }
 
-/// Ask for the three values. Enter (or the end of input) keeps the current value.
+/// Ask for the three values. Enter keeps the current value; the end of input stops asking
+/// and keeps the rest.
 pub fn prompt_edits(
     current: &LlmConfig,
     input: &mut dyn BufRead,
@@ -27,16 +28,24 @@ pub fn prompt_edits(
         "Strata（或其他 OpenAI 相容 server）的位址 base_url [{}]: ",
         current.base_url
     );
-    while let Some(answer) = ask(input, out, &question)? {
-        match validate_base_url(&answer) {
-            Ok(url) => {
-                edits.base_url = Some(url);
-                break;
-            }
-            Err(e) => writeln!(out, "{e}；請重新輸入，或直接按 Enter 保留目前的值")?,
+    loop {
+        match ask(input, out, &question)? {
+            Answer::Eof => return Ok(edits),
+            Answer::Empty => break,
+            Answer::Text(answer) => match validate_base_url(&answer) {
+                Ok(url) => {
+                    edits.base_url = Some(url);
+                    break;
+                }
+                Err(e) => writeln!(out, "{e}；請重新輸入，或直接按 Enter 保留目前的值")?,
+            },
         }
     }
-    edits.model = ask(input, out, &format!("模型名稱 model [{}]: ", current.model))?;
+    match ask(input, out, &format!("模型名稱 model [{}]: ", current.model))? {
+        Answer::Eof => return Ok(edits),
+        Answer::Empty => {}
+        Answer::Text(model) => edits.model = Some(model),
+    }
     let key_state = if current.api_key.is_empty() {
         "未設定"
     } else {
@@ -49,18 +58,29 @@ pub fn prompt_edits(
     Ok(edits)
 }
 
-/// One prompt: `None` for an empty answer or the end of input, else the trimmed answer.
-fn ask(
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-    question: &str,
-) -> std::io::Result<Option<String>> {
+enum Answer {
+    /// The input ended (Ctrl-D, closed pipe).
+    Eof,
+    /// An empty line: keep the current value.
+    Empty,
+    Text(String),
+}
+
+fn ask(input: &mut dyn BufRead, out: &mut dyn Write, question: &str) -> std::io::Result<Answer> {
     write!(out, "{question}")?;
     out.flush()?;
     let mut line = String::new();
-    input.read_line(&mut line)?;
+    if input.read_line(&mut line)? == 0 {
+        // End the half-written prompt line so the shell prompt does not glue onto it.
+        writeln!(out)?;
+        return Ok(Answer::Eof);
+    }
     let answer = line.trim();
-    Ok((!answer.is_empty()).then(|| answer.to_string()))
+    Ok(if answer.is_empty() {
+        Answer::Empty
+    } else {
+        Answer::Text(answer.to_string())
+    })
 }
 
 pub fn show_text(cfg: &LlmConfig, path: &Path) -> String {
@@ -79,20 +99,59 @@ pub fn show_text(cfg: &LlmConfig, path: &Path) -> String {
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Ask the server for its model list. The error text never contains the API key.
-pub async fn check_connection(cfg: &LlmConfig) -> Result<Vec<String>, String> {
+/// Why the connection check failed. `message` never contains the API key.
+#[derive(Debug)]
+pub struct ConnectionError {
+    pub message: String,
+    /// The server answered, but refused the API key (HTTP 401 or 403).
+    pub auth_rejected: bool,
+}
+
+/// Ask the server for its model list.
+pub async fn check_connection(cfg: &LlmConfig) -> Result<Vec<String>, ConnectionError> {
     let client = LlmClient::new(cfg, CHECK_TIMEOUT);
     let result = tokio::time::timeout(CHECK_TIMEOUT, client.list_models())
         .await
-        .map_err(|_| "timed out after 5s".to_string())?;
+        .map_err(|_| ConnectionError {
+            message: "timed out after 5s".to_string(),
+            auth_rejected: false,
+        })?;
     result.map_err(|e| {
         let text = e.to_string();
-        if cfg.api_key.is_empty() {
-            text
-        } else {
-            text.replace(&cfg.api_key, "***")
+        ConnectionError {
+            message: if cfg.api_key.is_empty() {
+                text
+            } else {
+                text.replace(&cfg.api_key, "***")
+            },
+            auth_rejected: matches!(e, LlmError::Http(401 | 403, _)),
         }
     })
+}
+
+/// Replace the file in one step (write a temp file next to it, then rename), so a crash
+/// cannot leave half a config. A new file is private to the user on Unix: it holds the key.
+fn write_config_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp); // a leftover from a crashed run
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Read one answer without echoing it; the end of input counts as an empty answer.
@@ -158,17 +217,21 @@ pub async fn run(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, updated)?;
+    write_config_file(&path, &updated)?;
     writeln!(out, "saved: {}", path.display())?;
 
     // Check with the values as they are now in the file.
     let saved = Config::load_from(&path)?;
     match check_connection(&saved.llm).await {
         Ok(models) => writeln!(out, "reachable: yes\nmodels: {}", models.join(", "))?,
-        Err(why) => writeln!(
-            out,
-            "reachable: no ({why})\n值已經存檔；server 起來之後可以再跑 llm-bridge config --show 確認。"
-        )?,
+        Err(why) => {
+            let hint = if why.auth_rejected {
+                "值已經存檔；但 server 拒絕了這個 API key，請再跑一次 llm-bridge config 設定正確的 key。"
+            } else {
+                "值已經存檔；server 起來之後可以再跑 llm-bridge config --show 確認。"
+            };
+            writeln!(out, "reachable: no ({})\n{hint}", why.message)?;
+        }
     }
     Ok(0)
 }
@@ -195,41 +258,44 @@ mod tests {
 
     #[test]
     fn prompt_enter_keeps_everything() {
-        let (edits, _) = prompt(
-            &cfg(""),
-            "
-
-",
-            "",
-        );
+        let (edits, _) = prompt(&cfg(""), "\n\n", "");
         assert_eq!(edits, LlmEdits::default());
     }
 
     #[test]
     fn prompt_takes_typed_values_trimmed() {
-        let (edits, _) = prompt(
-            &cfg(""),
-            "  http://h:1/v1 
-m2
-",
-            " secret ",
-        );
+        let (edits, _) = prompt(&cfg(""), "  http://h:1/v1 \nm2\n", " secret ");
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert_eq!(edits.model.as_deref(), Some("m2"));
         assert_eq!(edits.api_key.as_deref(), Some("secret"));
     }
 
     #[test]
-    fn prompt_eof_keeps_the_rest() {
-        let (edits, _) = prompt(
+    fn prompt_eof_stops_asking_and_keeps_the_rest() {
+        let mut out = Vec::new();
+        let mut key_prompts = 0;
+        let mut read_secret = |_: &str| {
+            key_prompts += 1;
+            Ok("k".to_string())
+        };
+        let edits = prompt_edits(
             &cfg(""),
-            "http://h:1/v1
-",
-            "",
-        );
+            &mut "http://h:1/v1\n".as_bytes(),
+            &mut out,
+            &mut read_secret,
+        )
+        .unwrap();
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert_eq!(edits.model, None);
         assert_eq!(edits.api_key, None);
+        assert_eq!(key_prompts, 0, "the key prompt must not run after EOF");
+    }
+
+    #[test]
+    fn prompt_eof_at_the_first_question_asks_nothing_more() {
+        let (edits, out) = prompt(&cfg(""), "", "k");
+        assert_eq!(edits, LlmEdits::default());
+        assert!(!out.contains("模型名稱"), "{out}");
     }
 
     #[test]
@@ -242,10 +308,7 @@ m2
         };
         prompt_edits(
             &cfg("TOPSECRET"),
-            &mut "
-
-"
-            .as_bytes(),
+            &mut "\n\n".as_bytes(),
             &mut out,
             &mut read_secret,
         )
@@ -265,16 +328,8 @@ m2
             asked.push(q.to_string());
             Ok("s3cret".to_string())
         };
-        let edits = prompt_edits(
-            &cfg(""),
-            &mut "
-
-"
-            .as_bytes(),
-            &mut out,
-            &mut read_secret,
-        )
-        .unwrap();
+        let edits =
+            prompt_edits(&cfg(""), &mut "\n\n".as_bytes(), &mut out, &mut read_secret).unwrap();
         assert_eq!(edits.api_key.as_deref(), Some("s3cret"));
         assert_eq!(asked.len(), 1);
         assert!(asked[0].contains("API key"), "{asked:?}");
@@ -284,32 +339,50 @@ m2
 
     #[test]
     fn prompt_asks_again_after_a_bad_base_url() {
-        let (edits, out) = prompt(
-            &cfg(""),
-            "nope
-http://h:1/v1
-
-",
-            "",
-        );
+        let (edits, out) = prompt(&cfg(""), "nope\nhttp://h:1/v1\n\n", "");
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert!(out.contains("http://"), "{out}");
     }
 
-    #[tokio::test]
-    async fn connection_errors_never_contain_the_key() {
+    async fn status_server(status: u16, body: &str) -> wiremock::MockServer {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("bad key TOPSECRET"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
             .mount(&server)
             .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn connection_errors_never_contain_the_key() {
+        let server = status_server(401, "bad key TOPSECRET").await;
         let mut c = cfg("TOPSECRET");
         c.base_url = format!("{}/v1", server.uri());
         let err = check_connection(&c).await.unwrap_err();
-        assert!(err.contains("401"), "{err}");
-        assert!(!err.contains("TOPSECRET"), "{err}");
+        assert!(err.message.contains("401"), "{}", err.message);
+        assert!(!err.message.contains("TOPSECRET"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_is_flagged_as_an_auth_problem() {
+        for status in [401, 403] {
+            let server = status_server(status, "no").await;
+            let mut c = cfg("k");
+            c.base_url = format!("{}/v1", server.uri());
+            assert!(check_connection(&c).await.unwrap_err().auth_rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_error_or_a_dead_port_is_not_an_auth_problem() {
+        let server = status_server(500, "boom").await;
+        let mut c = cfg("k");
+        c.base_url = format!("{}/v1", server.uri());
+        assert!(!check_connection(&c).await.unwrap_err().auth_rejected);
+        c.base_url = "http://127.0.0.1:9/v1".to_string();
+        assert!(!check_connection(&c).await.unwrap_err().auth_rejected);
     }
 
     #[test]
@@ -320,5 +393,38 @@ http://h:1/v1
         assert!(!set.contains("TOPSECRET"), "{set}");
         assert!(show_text(&cfg(""), p).contains("api_key: not set"));
         assert!(set.contains("config: /x/config.toml"), "{set}");
+    }
+
+    #[test]
+    fn write_config_file_creates_the_file_and_leaves_no_temp_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        write_config_file(&p, "a = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 1\n");
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.toml".to_string()]);
+    }
+
+    #[test]
+    fn write_config_file_replaces_an_existing_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "old = 1\n").unwrap();
+        write_config_file(&p, "new = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new = 2\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_file_makes_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        write_config_file(&p, "a = 1\n").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

@@ -20,7 +20,7 @@
 
 ### 1. 發版：cargo-dist
 
-- 用 cargo-dist 產生 `.github/workflows/release.yml` 和 `Cargo.toml` 裡的 `[workspace.metadata.dist]`（版本由 builder 查當時最新的）。
+- 用 cargo-dist 產生 `.github/workflows/release.yml` 和 `dist-workspace.toml`（實作時 cargo-dist 是 0.34.0，設定放在這個檔，不再放 `Cargo.toml` 的 `[workspace.metadata.dist]`）。
 - 目標平台：`x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`。
 - 安裝器：`shell`（`llm-bridge-installer.sh`）和 `powershell`（`llm-bridge-installer.ps1`）。附上 updater（`llm-bridge-update`）。
 - 推 `v*` tag 觸發：建置兩個平台、建立 GitHub Release、上傳壓縮檔和安裝腳本。
@@ -37,6 +37,11 @@
 | `llm-bridge config --show` | 印出生效的三個值和 `config.toml` 的路徑；`api_key` 只顯示是否有設定，不印內容 |
 
 - **寫入：** 用 `toml_edit`（已經是相依套件）只改 `[llm]` 的這三個鍵，保留註解、其他區段和 CRLF/LF 換行。檔案或上層資料夾不存在就建立。路徑沿用現有的 `config::config_path()`（含 `LLM_BRIDGE_CONFIG` 覆蓋）。
+- **輸入檢查：** `base_url` 必須是帶主機名稱的 `http(s)://` 位址；`model` 和 `api_key` 去掉前後空白，空白的 `model` 會被拒絕（`api_key` 空白代表清除）。互動模式和旗標模式規則相同。
+- **API key 輸入不回顯：** 互動模式讀 key 時關掉終端機的回顯（`rpassword`），避免留在畫面捲動區。旗標模式的 key 會留在 shell 歷史，README 提醒自用時走互動模式。
+- **寫檔方式：** 先寫同資料夾的暫存檔再改名，避免中途失敗留下半個檔案；Unix 上新檔權限是 0600（裡面有 api key）。檔頭的 UTF-8 BOM 會保留。
+- **連不上的提示：** HTTP 401 或 403 時提示「server 拒絕了這個 API key」，其他失敗仍提示「server 起來之後再確認」。
+- **互動模式的輸入結束（Ctrl-D）：** 不再問後面的題目，已經回答的值照常寫入。
 - **既有檔案解析失敗：** 整個中止、不寫任何東西，錯誤訊息帶檔案路徑（跟 `init` 的規則一致）。
 - **連線檢查：** 寫入之後對 `<base_url>/models` 打一次請求，印出「連得上」或警告原因。連不上不影響 exit code，值照樣存（Tailscale 位址有時網路還沒起來）。
 - **非終端機且沒給旗標：** 不問問題，印用法並 exit 1，避免在腳本裡卡住。

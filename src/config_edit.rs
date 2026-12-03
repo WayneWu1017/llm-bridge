@@ -19,27 +19,42 @@ impl LlmEdits {
     }
 }
 
-/// Trimmed `base_url`; it must start with `http://` or `https://`.
+/// Trimmed `base_url`: `http://` or `https://`, followed by a valid host.
 pub fn validate_base_url(s: &str) -> Result<String, String> {
     let url = s.trim();
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    let valid = (lower.starts_with("http://") || lower.starts_with("https://"))
+        && reqwest::Url::parse(url).is_ok_and(|u| u.host_str().is_some_and(|h| !h.is_empty()));
+    if valid {
         Ok(url.to_string())
     } else {
         Err(format!(
-            "base_url must start with http:// or https:// (got {url:?})"
+            "base_url must be an http:// or https:// address with a host (got {url:?})"
         ))
     }
 }
 
 /// Write the `Some` values into `[llm]`; nothing is written when any value is invalid.
+/// Values are trimmed; a blank model is refused (a blank API key clears it).
 pub fn apply_llm_edits(existing: Option<&str>, edits: &LlmEdits) -> Result<String, String> {
     let base_url = edits
         .base_url
         .as_deref()
         .map(validate_base_url)
         .transpose()?;
-    let mut doc: DocumentMut = parse(existing.unwrap_or(""))?;
+    let model = edits.model.as_deref().map(str::trim);
+    if model == Some("") {
+        return Err("model must not be empty".to_string());
+    }
+    let api_key = edits.api_key.as_deref().map(str::trim);
+
+    // A UTF-8 BOM (some Windows editors add one) is set aside and put back afterwards.
+    let original = existing.unwrap_or("");
+    let (bom, body) = match original.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", original),
+    };
+    let mut doc: DocumentMut = parse(body)?;
     let table = doc
         .entry("llm")
         .or_insert_with(|| Item::Table(Table::new()))
@@ -48,13 +63,13 @@ pub fn apply_llm_edits(existing: Option<&str>, edits: &LlmEdits) -> Result<Strin
     if let Some(v) = &base_url {
         set_str(table, "base_url", v);
     }
-    if let Some(v) = &edits.model {
+    if let Some(v) = model {
         set_str(table, "model", v);
     }
-    if let Some(v) = &edits.api_key {
+    if let Some(v) = api_key {
         set_str(table, "api_key", v);
     }
-    Ok(keep_eol(existing.unwrap_or(""), doc.to_string()))
+    Ok(format!("{bom}{}", keep_eol(body, doc.to_string())))
 }
 
 /// Set a string key; an existing value keeps its surrounding whitespace and comment.
@@ -196,6 +211,34 @@ model = \"x\" # keep me
 ";
         let out = apply_llm_edits(Some(existing), &edits(None, Some("y"), None)).unwrap();
         assert!(out.contains("model = \"y\" # keep me"), "{out}");
+    }
+
+    #[test]
+    fn url_without_a_host_is_rejected() {
+        assert!(validate_base_url("http://").is_err());
+        assert!(validate_base_url("http:// h/v1").is_err());
+        assert!(validate_base_url("http://h:1/v1").is_ok());
+    }
+
+    #[test]
+    fn model_and_key_are_trimmed() {
+        let out = apply_llm_edits(None, &edits(None, Some("  m  "), Some(" k \t"))).unwrap();
+        assert_eq!(llm(&out)["model"].as_str(), Some("m"));
+        assert_eq!(llm(&out)["api_key"].as_str(), Some("k"));
+    }
+
+    #[test]
+    fn empty_model_is_an_error_and_writes_nothing() {
+        assert!(apply_llm_edits(None, &edits(None, Some("   "), None)).is_err());
+    }
+
+    #[test]
+    fn utf8_bom_is_kept() {
+        let existing = "\u{feff}# mine\n[llm]\nmodel = \"x\"\n";
+        let out = apply_llm_edits(Some(existing), &edits(None, Some("y"), None)).unwrap();
+        assert!(out.starts_with('\u{feff}'), "{out:?}");
+        assert!(out.contains("# mine"), "{out:?}");
+        assert_eq!(out.matches('\u{feff}').count(), 1);
     }
 
     #[test]

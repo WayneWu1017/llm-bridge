@@ -24,7 +24,7 @@ curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/ll
 
 ```powershell
 # Windows（PowerShell）
-irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex; & "$env:USERPROFILE\.cargo\bin\llm-bridge.exe" config
+irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex; & "$(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" })\bin\llm-bridge.exe" config
 ```
 
 兩個平台的指令都用完整路徑呼叫 `config`，是因為安裝腳本只會修改之後開啟的終端機的 PATH（Linux 是寫進 `~/.profile`）。這個終端機要直接打 `llm-bridge`，得先開新的終端機。
@@ -41,6 +41,7 @@ irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridg
 llm-bridge config                       # 在終端機裡依序問，直接按 Enter 就保留目前的值
 llm-bridge config --base-url http://100.64.0.5:47831/v1 --model iq3_s --api-key KEY
                                         # 帶旗標就不問，只寫給的值（腳本用）；--api-key "" 清除
+                                        # 注意：api key 寫在指令列會留在 shell 歷史裡；自己用就走上面的互動模式（輸入時不回顯）
 llm-bridge config --show                # 顯示目前生效的值和設定檔位置（api key 只顯示有沒有設定）
 ```
 

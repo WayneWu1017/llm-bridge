@@ -95,6 +95,65 @@ async fn reachable_server_lists_models() {
     assert!(stdout.contains("iq3_s"), "{stdout}");
 }
 
+#[tokio::test]
+async fn a_refused_key_gets_its_own_hint() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("nope"))
+        .mount(&server)
+        .await;
+    let (_d, cfg) = tmp();
+    let url = format!("{}/v1", server.uri());
+    let out = tokio::task::spawn_blocking(move || {
+        run(
+            &cfg,
+            &["config", "--base-url", &url, "--api-key", "TOPSECRET"],
+        )
+    })
+    .await
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("reachable: no"), "{stdout}");
+    assert!(stdout.contains("拒絕了這個 API key"), "{stdout}");
+    assert!(!stdout.contains("TOPSECRET") && !stderr.contains("TOPSECRET"));
+}
+
+#[test]
+fn flag_values_are_checked_like_prompt_answers() {
+    let (_d, cfg) = tmp();
+    for args in [
+        vec!["config", "--model", "   "],
+        vec!["config", "--base-url", "http://"],
+    ] {
+        let out = run(&cfg, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {:?}", text(&out));
+        assert!(!cfg.exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn flag_values_are_trimmed() {
+    let (_d, cfg) = tmp();
+    let out = run(
+        &cfg,
+        &[
+            "config",
+            "--model",
+            "  m  ",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let shown = text(&run(&cfg, &["config", "--show"])).0;
+    assert!(
+        shown.contains("model: m\n") || shown.ends_with("model: m"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn no_flags_without_a_terminal_is_a_usage_error() {
     let (_d, cfg) = tmp();
