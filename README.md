@@ -15,17 +15,37 @@
 
 ## 安裝
 
-需要 Rust stable（Windows 要有 MSVC Build Tools）。
+不用 clone repo，也不用裝 Rust。貼一行指令，它會下載預編譯的執行檔放進 `~/.cargo/bin`（Windows 是 `%USERPROFILE%\.cargo\bin`）並加到 PATH，接著跑 `llm-bridge config` 設定這台電腦要連的 server。支援 Windows 和 Linux（x86_64）。
 
 ```bash
-cargo install --path .
+# Linux
+curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.sh | sh && "${CARGO_HOME:-$HOME/.cargo}/bin/llm-bridge" config
 ```
 
-執行檔會放在 `~/.cargo/bin/`（Windows 是 `%USERPROFILE%\.cargo\bin\llm-bridge.exe`）。
+```powershell
+# Windows（PowerShell）
+irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex; & "$(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" })\bin\llm-bridge.exe" config
+```
+
+兩個平台的指令都用完整路徑呼叫 `config`，是因為安裝腳本只會修改之後開啟的終端機的 PATH（Linux 是寫進 `~/.profile`）。這個終端機要直接打 `llm-bridge`，得先開新的終端機。
+
+- **更新：** 重跑同一行安裝指令，或執行 `llm-bridge-update`。
+- **開發者：** 需要 Rust stable（Windows 要有 MSVC Build Tools），在 clone 下來的 repo 裡 `cargo install --path .`。
+- 安裝**不會**執行 `llm-bridge init`。llm-bridge 一律逐專案啟用，進專案後再跑 `init`（見下）。
 
 ## 設定
 
-不放設定檔就用預設值，預設會連 `http://127.0.0.1:47831/v1`、model `iq3_s`。
+不放設定檔就用預設值，預設會連 `http://127.0.0.1:47831/v1`、model `iq3_s`。每台電腦不一樣的三個值（`base_url`、`model`、`api_key`）用 `llm-bridge config` 設定，不必手改 toml：
+
+```bash
+llm-bridge config                       # 在終端機裡依序問，直接按 Enter 就保留目前的值
+llm-bridge config --base-url http://100.64.0.5:47831/v1 --model iq3_s --api-key KEY
+                                        # 帶旗標就不問，只寫給的值（腳本用）；--api-key "" 清除
+                                        # 注意：api key 寫在指令列會留在 shell 歷史裡；自己用就走上面的互動模式（輸入時不回顯）
+llm-bridge config --show                # 顯示目前生效的值和設定檔位置（api key 只顯示有沒有設定）
+```
+
+它只改全域設定檔 `[llm]` 的這三個鍵，檔案裡的註解和其他設定都保留。寫完會對 `<base_url>/models` 試連一次：連不上只警告，值照樣存。`limits`、`reasoning_effort` 等其他設定要手動編輯（見下面的範例檔）。
 
 | | Windows | Linux |
 |---|---|---|
@@ -238,6 +258,16 @@ cargo test                                  # 單元測試 + 端到端測試（�
 cargo test codegraph -- --ignored           # 需要本機有安裝 codegraph
 cargo clippy --all-targets -- -D warnings
 ```
+
+### 發版
+
+用 [cargo-dist](https://github.com/axodotdev/cargo-dist)（設定在 `dist-workspace.toml`，workflow 是 `.github/workflows/release.yml`，後者由 `dist generate` 產生，不要手改）。推一個 `v*` tag 就會在 Windows 和 Linux 上建置，並建立 GitHub Release，附上壓縮檔、`llm-bridge-installer.sh`、`llm-bridge-installer.ps1` 和更新程式：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Release 失敗時，到 GitHub 的 Actions 頁面看 Release workflow 的 log。tag 要跟 `Cargo.toml` 的 `version` 一致。上面的安裝指令是匿名下載 Release 檔案，所以 repo 要保持公開。
 
 ## 實測
 

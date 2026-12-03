@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use llm_bridge::codegraph::{CodegraphPool, detect_command};
 use llm_bridge::config::{self, Config};
+use llm_bridge::config_cmd::{self, ConfigArgs};
+use llm_bridge::config_edit::LlmEdits;
 use llm_bridge::llm::LlmClient;
 use llm_bridge::manager::TaskManager;
 use llm_bridge::progress::state_text;
@@ -48,6 +50,20 @@ enum Command {
         #[arg(long)]
         local: bool,
     },
+    /// Set this computer's Strata address, model and API key (asks when run in a terminal).
+    Config {
+        /// Server address, e.g. http://100.64.0.5:47831/v1
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Use --api-key "" to clear it.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Print the current settings (the API key only as set / not set).
+        #[arg(long)]
+        show: bool,
+    },
     /// Remove everything `init` added to this project.
     Uninit {
         #[arg(long)]
@@ -79,8 +95,22 @@ and talk to it over stdin/stdout, so running it by hand just waits for a client.
 To set it up for a project, run in that project:
   llm-bridge init      register it with Claude Code, Codex and Antigravity CLI
   llm-bridge uninit    remove that setup again
+  llm-bridge config    set the Strata address, model and API key for this computer
 
 More: llm-bridge --help";
+
+/// The hint, plus a nudge to run `config` first when this computer has no config file yet.
+fn terminal_hint(config_exists: bool) -> String {
+    if config_exists {
+        TERMINAL_HINT.to_string()
+    } else {
+        format!(
+            "{TERMINAL_HINT}
+
+No config file yet: run `llm-bridge config` first to set the server address."
+        )
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -88,7 +118,7 @@ fn main() -> anyhow::Result<()> {
         None => {
             // Clients always pipe stdin; a terminal means a person ran it by hand.
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                eprintln!("{TERMINAL_HINT}");
+                eprintln!("{}", terminal_hint(config::config_path().exists()));
                 return Ok(());
             }
             serve()
@@ -103,6 +133,12 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Uninit { path, target }) => {
             run_setup(false, path, target, None, false, false)
         }
+        Some(Command::Config {
+            base_url,
+            model,
+            api_key,
+            show,
+        }) => run_config(base_url, model, api_key, show),
         Some(Command::Guidance) => {
             println!("{}", setup::markdown::guidance());
             Ok(())
@@ -112,6 +148,29 @@ fn main() -> anyhow::Result<()> {
             timeout_secs,
         }) => run_wait(task_ids, timeout_secs),
     }
+}
+
+#[tokio::main]
+async fn run_config(
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    show: bool,
+) -> anyhow::Result<()> {
+    let args = ConfigArgs {
+        edits: LlmEdits {
+            base_url,
+            model,
+            api_key,
+        },
+        show,
+        interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    };
+    let code = config_cmd::run(args, &mut std::io::stdin().lock(), &mut std::io::stdout()).await?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn run_wait(task_ids: Vec<String>, timeout_secs: Option<u64>) -> anyhow::Result<()> {
@@ -255,4 +314,18 @@ fn init_tracing(log_dir: &std::path::Path) {
         .with(stderr)
         .with(file)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hint_lists_config_and_nudges_only_without_a_config_file() {
+        let without = terminal_hint(false);
+        let with = terminal_hint(true);
+        assert!(with.contains("llm-bridge config"), "{with}");
+        assert!(without.contains("No config file yet"), "{without}");
+        assert!(!with.contains("No config file yet"), "{with}");
+    }
 }
