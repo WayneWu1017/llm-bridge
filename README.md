@@ -15,21 +15,27 @@
 
 ## 安裝
 
-不用 clone repo，也不用裝 Rust。貼一行指令，它會下載預編譯的執行檔放進 `~/.cargo/bin`（Windows 是 `%USERPROFILE%\.cargo\bin`）並加到 PATH，接著跑 `llm-bridge config` 設定這台電腦要連的 server。支援 Windows 和 Linux（x86_64）。
+不用 clone repo，也不用裝 Rust。分兩步：先裝，再開一個**新的終端機**設定這台電腦要連的 server。支援 Windows 和 Linux（x86_64）。
+
+**1. 安裝**：下載預編譯的執行檔，放進 `~/.cargo/bin`（Windows 是 `%USERPROFILE%\.cargo\bin`）並加到 PATH。
 
 ```bash
 # Linux
-curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.sh | sh && "${CARGO_HOME:-$HOME/.cargo}/bin/llm-bridge" config
+curl -fsSL https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.sh | sh
 ```
 
 ```powershell
 # Windows（PowerShell）
-irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex; & "$(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" })\bin\llm-bridge.exe" config
+irm https://github.com/WayneWu1017/llm-bridge/releases/latest/download/llm-bridge-installer.ps1 | iex
 ```
 
-兩個平台的指令都用完整路徑呼叫 `config`，是因為安裝腳本只會修改之後開啟的終端機的 PATH（Linux 是寫進 `~/.profile`）。這個終端機要直接打 `llm-bridge`，得先開新的終端機。
+**2. 開新的終端機**（安裝腳本改的 PATH 只對之後開的終端機生效），設定 server：
 
-- **更新：** 重跑同一行安裝指令，或執行 `llm-bridge-update`。
+```bash
+llm-bridge config
+```
+
+- **更新：** 重跑第 1 步的安裝指令，或執行 `llm-bridge-update`。
 - **開發者：** 需要 Rust stable（Windows 要有 MSVC Build Tools），在 clone 下來的 repo 裡 `cargo install --path .`。
 - 安裝**不會**執行 `llm-bridge init`。llm-bridge 一律逐專案啟用，進專案後再跑 `init`（見下）。
 
