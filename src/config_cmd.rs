@@ -85,16 +85,46 @@ fn ask(input: &mut dyn BufRead, out: &mut dyn Write, question: &str) -> std::io:
 
 pub fn show_text(cfg: &LlmConfig, path: &Path) -> String {
     format!(
-        "config: {}\nbase_url: {}\nmodel: {}\napi_key: {}",
+        "config: {}\nserver: {}\nbase_url: {}\nmodel: {}\napi_key: {}\n{}",
         path.display(),
+        cfg.server.as_str(),
         cfg.base_url,
         cfg.model,
         if cfg.api_key.is_empty() {
             "not set"
         } else {
             "set"
-        }
+        },
+        cfg.sends_line()
     )
+}
+
+/// A `--server` that changes the type, without an address of its own, takes that type's
+/// usual address (returns a line saying so). A type with no usual address (`other`) needs
+/// the address given.
+fn resolve_server_edit(
+    current: &LlmConfig,
+    edits: &mut LlmEdits,
+) -> Result<Option<String>, String> {
+    let Some(kind) = edits.server else {
+        return Ok(None);
+    };
+    if kind == current.server || edits.base_url.is_some() {
+        return Ok(None);
+    }
+    match kind.caps().default_base_url {
+        Some(url) => {
+            edits.base_url = Some(url.to_string());
+            Ok(Some(format!(
+                "server 類型改成 {}：base_url 重設為 {url}（要用別的位址請加 --base-url）",
+                kind.as_str()
+            )))
+        }
+        None => Err(format!(
+            "server 類型 {} 沒有預設位址，請用 --base-url 指定",
+            kind.as_str()
+        )),
+    }
 }
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,7 +211,7 @@ fn hidden_prompt(question: &str) -> std::io::Result<String> {
 const USAGE: &str = "llm-bridge config: 沒有給任何值，而且這裡不是終端機，沒辦法問問題。
 用法：
   llm-bridge config                      在終端機裡依序問 base_url、model、api key
-  llm-bridge config --base-url <URL> --model <NAME> --api-key <KEY>
+  llm-bridge config --server <strata|ollama|llamacpp|lmstudio|vllm|other> --base-url <URL> --model <NAME> --api-key <KEY>
                                          直接寫入給的值（可以只給其中幾個）
   llm-bridge config --show               顯示目前生效的設定";
 
@@ -203,7 +233,7 @@ pub async fn run(
         writeln!(out, "{}", show_text(&current.llm, &path))?;
         return Ok(0);
     }
-    let edits = if !args.edits.is_empty() {
+    let mut edits = if !args.edits.is_empty() {
         args.edits
     } else if args.interactive {
         prompt_edits(&current.llm, input, out, &mut hidden_prompt)?
@@ -214,6 +244,14 @@ pub async fn run(
     if edits.is_empty() {
         writeln!(out, "沒有變更")?;
         return Ok(0);
+    }
+    match resolve_server_edit(&current.llm, &mut edits) {
+        Ok(Some(note)) => writeln!(out, "{note}")?,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("llm-bridge config: {e}");
+            return Ok(1);
+        }
     }
     let existing = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -235,6 +273,7 @@ pub async fn run(
     }
     write_config_file(&path, &updated)?;
     writeln!(out, "saved: {}", path.display())?;
+    writeln!(out, "已經開著的 Claude Code / Codex 要重開，才會用新設定。")?;
 
     // Check with the values as they are now in the file.
     let saved = Config::load_from(&path)?;
