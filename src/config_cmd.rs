@@ -154,12 +154,28 @@ fn write_config_file(path: &Path, text: &str) -> std::io::Result<()> {
     result
 }
 
-/// Read one answer without echoing it; the end of input counts as an empty answer.
-fn hidden_prompt(question: &str) -> std::io::Result<String> {
-    match rpassword::prompt_password(question) {
+/// Ask for one answer that is not echoed. The question goes through `out` (Rust's stdout),
+/// not through the password reader: on Windows `rpassword::prompt_password` writes the
+/// question's UTF-8 bytes straight to the console, which shows Chinese as garbage under a
+/// non-UTF-8 code page. The end of input counts as an empty answer.
+fn ask_hidden(
+    out: &mut dyn Write,
+    question: &str,
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    write!(out, "{question}")?;
+    out.flush()?;
+    let result = read();
+    // Nothing the user typed was shown, so the Enter did not end the line either.
+    writeln!(out)?;
+    match result {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(String::new()),
         other => other,
     }
+}
+
+fn hidden_prompt(question: &str) -> std::io::Result<String> {
+    ask_hidden(&mut std::io::stdout(), question, rpassword::read_password)
 }
 
 const USAGE: &str = "llm-bridge config: 沒有給任何值，而且這裡不是終端機，沒辦法問問題。
@@ -383,6 +399,43 @@ mod tests {
         assert!(!check_connection(&c).await.unwrap_err().auth_rejected);
         c.base_url = "http://127.0.0.1:9/v1".to_string();
         assert!(!check_connection(&c).await.unwrap_err().auth_rejected);
+    }
+
+    #[test]
+    fn ask_hidden_prints_the_question_itself_and_ends_the_line() {
+        let mut out = Vec::new();
+        let answer = ask_hidden(
+            &mut out,
+            "API key（輸入時不會顯示）[未設定]: ",
+            || Ok("s3cret".to_string()),
+        )
+        .unwrap();
+        assert_eq!(answer, "s3cret");
+        // The typed key is not echoed, so the prompt line must be ended by us.
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "API key（輸入時不會顯示）[未設定]: \n"
+        );
+    }
+
+    #[test]
+    fn ask_hidden_treats_the_end_of_input_as_an_empty_answer() {
+        let mut out = Vec::new();
+        let answer = ask_hidden(&mut out, "q: ", || {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        })
+        .unwrap();
+        assert_eq!(answer, "");
+    }
+
+    #[test]
+    fn ask_hidden_passes_other_errors_on() {
+        let mut out = Vec::new();
+        let err = ask_hidden(&mut out, "q: ", || {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]
