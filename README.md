@@ -11,7 +11,8 @@
 
 雲端 agent 只要交代一句話，地端模型會自己找 context、直接改檔、跑驗證，最後回傳一份精簡報告：狀態、改了哪些檔、驗證結果、一段說明。雲端不用把 code 讀進來再寫出去。
 
-設計文件：[`docs/superpowers/specs/`](docs/superpowers/specs/)（本體、單一專案 init、委派調校）
+設計文件：[`docs/superpowers/specs/`](docs/superpowers/specs/)（本體、單一專案 init、委派調校）  
+實測報告：[`docs/reports/`](docs/reports/README.md)（各專案雲地協作效益、缺點與實測紀錄）
 
 ## 安裝
 
@@ -286,50 +287,3 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 Release 失敗時，到 GitHub 的 Actions 頁面看 Release workflow 的 log。tag 要跟 `Cargo.toml` 的 `version` 一致。上面的安裝指令是匿名下載 Release 檔案，所以 repo 要保持公開。
-
-## 實測
-
-2026-11-30，Windows 11，Strata `iq3_s`（Qwen3.8-Flash-Next IQ3_S），測試專案有跑過 codegraph init。
-
-任務：「把 `parse_percent` 從 panic 改成回傳 `Result<u8, String>`，拒絕空字串、非數字和大於 100 的值，並為每種錯誤補測試；`cargo test` 通過才算完成」。
-
-| 項目 | 結果 |
-|---|---|
-| 結果 | `success`，`cargo test` 第一次驗證就通過 |
-| 耗時 | 1 分 01 秒，8 次模型呼叫、11 次工具呼叫 |
-| 雲端 agent 這邊 | 2 次 MCP 呼叫（`delegate_task` 加 1 次 `await_task`），收到約 1,000 字元的報告 |
-| 地端 token | 27.7k in / 3.4k out |
-| prefix cache | 第 2 輪起每輪都命中上一輪幾乎全部的 prompt（例如 `cache_n` 5189 / prompt 5400） |
-| codegraph | 模型用 `codegraph_callers` 確認沒有其他呼叫端 |
-
-產出：+52 −3 行，除了題目要求的三種錯誤，還多處理了負數和超大數字，並加上 4 個新測試。
-
-### 2026-12-01：背景等待與 thinking 等級
-
-用 3 個 client 各自委派同一個小任務：在 Python 專案加上 `truncate_words(text, n)` 和 unittest。設定為 `reasoning: "low"`、`max_tool_calls: 15`、`wait_secs: 0`，然後照 init 寫入的說明在背景等待。
-
-| Client | 等待方式 | 地端任務 | 備註 |
-|---|---|---|---|
-| Claude Code 2.1.333 | Bash `run_in_background: true` 執行 `llm-bridge wait`，結束時收到通知 | success，6/15 tool calls，16s | 專案要先被信任，`settings.local.json` 的允許規則才生效 |
-| Codex CLI 0.169.0 | `exec_command` 執行 `llm-bridge wait`，接著 1 次 `write_stdin`，任務一結束就返回 | success，5/15 tool calls，12s | sandbox（workspace-write）讀得到資料目錄，沒有核准提示；MCP 工具需要 `default_tools_approval_mode = "approve"` |
-| Antigravity CLI 1.5.20 | `run_command` 加 `BypassSandbox: true` 執行 `llm-bridge wait` | success，13s | 不加 `BypassSandbox` 時，sandbox 看不到資料目錄，會出現 `unknown task id` |
-
-- 3 個任務的 verify 都是第一次就通過。報告顯示 `reasoning low`、單輪 context 約 2k tokens、輸出約 700 tokens，其中 reasoning 不到 100。
-- Strata 排隊實測：排在另一個請求後面的串流請求，約 10 秒就收到 header，之後每 10 秒收到一次 `: keep-alive`，直到輪到它。實測排隊長達 453 秒也不會因為閒置 timeout 而中斷。
-
-### 2026-12-02：接續任務與專案內狀態
-
-用 MCP 直接呼叫安裝好的 llm-bridge（`reasoning: "low"`），在暫存的 git 專案裡委派「加一個 `clamp(x, lo, hi)` 函式和測試」，一開始只給 `max_tool_calls: 3`，讓它撞限；再用 `continue_task`（`extra_tool_calls: 15`）接續：
-
-| 項目 | 結果 |
-|---|---|
-| 第 1 次 run | `gave_up`，3/3 tool calls（都在讀檔），4 秒，沒有改檔 |
-| `continue_task` | 同一個 task id，`success`，verify 第一次就通過，3/15 tool calls，7 秒；報告多一行 `run: 2 (continued; run 1 ended gave_up)` |
-| prefix cache | 第 2 次 run 的 `prompt computed 592 tokens (cache hit 81%)`：接續時不必重讀整段歷史 |
-| 專案裡的紀錄 | `.llm-bridge/tasks/<id>/` 有 `state.json`、`input.json`、`messages.jsonl`、`manifest.json`、`snapshots/`；`git status` 只看到被改的兩個檔案，看不到 `.llm-bridge/` |
-| `revert_task` | 兩個檔案都還原到第 1 次 run 之前 |
-| 工具 | MCP 工具清單是 6 個（多了 `continue_task`） |
-
-Antigravity CLI（`agy --dangerously-skip-permissions -p`）也驗證了：在專案目錄裡不加 `BypassSandbox`，先用 `delegate_task`（`wait_secs: 0`）派 2 件任務，再用**一個**背景指令 `llm-bridge wait <id1> <id2>` 等全部。結果兩個任務都 `success`（`calc.py` +8、`text.py` +4），agy 只被叫醒一次（畫面顯示 `waiting for 1 background task(s)`）。任務紀錄都在專案內的 `.llm-bridge/tasks/`，`git status` 看不到它。
-
-還沒驗證的兩件事：`next dev`、`vite` 這類 watch 模式在任務執行期間（heartbeat 每 15 秒改寫一次專案內的 state.json）會不會被觸發重新編譯；`thinking_budget` 有單元測試確認請求內容，但沒有另外在 Strata 端觀察。
