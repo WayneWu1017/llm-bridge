@@ -2,6 +2,8 @@
 name = "llm-bridge"
 version = "0.1.0"
 edition = "2024"
+description = "MCP server that delegates coding tasks to a local LLM to save cloud quota"
+repository = "https://github.com/WayneWu1017/llm-bridge"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -30,3 +32,8 @@ uuid = { version = "1.29.3", features = ["v7"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 wiremock = "0.6.5"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
