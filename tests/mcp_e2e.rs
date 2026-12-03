@@ -220,6 +220,22 @@ async fn e2e_bridge_status_reports_model() {
 }
 
 #[tokio::test]
+async fn e2e_bridge_status_shows_what_is_sent() {
+    let h = start().await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(
+        t.contains("sends: reasoning_effort=yes, thinking_budget=yes"),
+        "{t}"
+    );
+    let h = start_with("server = \"ollama\"").await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(
+        t.contains("sends: reasoning_effort=no, thinking_budget=no"),
+        "{t}"
+    );
+}
+
+#[tokio::test]
 async fn e2e_delegate_accepts_new_params() {
     let h = start().await;
     let root = h.project.path().to_string_lossy().into_owned();

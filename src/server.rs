@@ -259,8 +259,9 @@ impl Bridge {
             format!("active tasks:\n{}", lines.join("\n"))
         };
         ok(format!(
-            "local model: {}\n{reach}\n{tasks}",
-            self.llm.base_url()
+            "local model: {}\n{}\n{reach}\n{tasks}",
+            self.llm.base_url(),
+            self.manager.llm_config().sends_line()
         ))
     }
 

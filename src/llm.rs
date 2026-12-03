@@ -125,7 +125,7 @@ pub struct ChatOutcome {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum LlmError {
-    #[error("cannot connect to the local model at {0} (is Strata running?)")]
+    #[error("cannot connect to the local model at {0} (is the server running?)")]
     Unreachable(String),
     #[error("the local model sent nothing before the request timeout")]
     Timeout,
@@ -919,6 +919,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LlmError::Unreachable(_)));
         assert!(err.to_string().contains(&url));
+        assert!(err.to_string().contains("is the server running?"), "{err}");
+        assert!(!err.to_string().contains("Strata"), "{err}");
     }
 
     /// A host that drops SYNs (e.g. a remote Strata that is down) must fail fast as

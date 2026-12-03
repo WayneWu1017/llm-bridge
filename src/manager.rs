@@ -190,6 +190,11 @@ impl TaskManager {
         }
     }
 
+    /// The `[llm]` settings this manager runs with.
+    pub fn llm_config(&self) -> &LlmConfig {
+        &self.inner.config.llm
+    }
+
     /// Change how long a stale heartbeat is watched before a task counts as dead (tests).
     pub fn with_stale_confirm(mut self, confirm: Duration) -> Self {
         Arc::get_mut(&mut self.inner)
