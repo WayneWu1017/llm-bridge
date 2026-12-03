@@ -1,5 +1,6 @@
 pub mod codegraph;
 pub mod config;
+pub mod config_edit;
 pub mod harness;
 pub mod init;
 pub mod llm;

@@ -160,7 +160,7 @@ pub fn bridge_toml_is_generated(text: &str) -> bool {
 }
 
 /// toml_edit writes LF for what it adds; a CRLF file stays CRLF.
-fn keep_eol(original: &str, out: String) -> String {
+pub(crate) fn keep_eol(original: &str, out: String) -> String {
     if original.contains("\r\n") {
         out.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
@@ -168,7 +168,7 @@ fn keep_eol(original: &str, out: String) -> String {
     }
 }
 
-fn parse(text: &str) -> Result<DocumentMut, String> {
+pub(crate) fn parse(text: &str) -> Result<DocumentMut, String> {
     text.parse::<DocumentMut>()
         .map_err(|e| format!("not valid TOML: {e}"))
 }
