@@ -9,6 +9,7 @@ use llm_bridge::llm::LlmClient;
 use llm_bridge::manager::TaskManager;
 use llm_bridge::progress::state_text;
 use llm_bridge::server::Bridge;
+use llm_bridge::server_kind::ServerKind;
 use llm_bridge::store::{STALE_CONFIRM_SECS, TaskStore, now_secs};
 use llm_bridge::wait::wait_all_on_disk;
 use std::path::PathBuf;
@@ -50,8 +51,12 @@ enum Command {
         #[arg(long)]
         local: bool,
     },
-    /// Set this computer's Strata address, model and API key (asks when run in a terminal).
+    /// Set this computer's server type, address, model and API key (asks when run in a terminal).
     Config {
+        /// Server type: strata, ollama, llamacpp, lmstudio, vllm or other. Changing it resets
+        /// the address to that type's usual one unless --base-url is given.
+        #[arg(long)]
+        server: Option<String>,
         /// Server address, e.g. http://100.64.0.5:47831/v1
         #[arg(long)]
         base_url: Option<String>,
@@ -134,11 +139,12 @@ fn main() -> anyhow::Result<()> {
             run_setup(false, path, target, None, false, false)
         }
         Some(Command::Config {
+            server,
             base_url,
             model,
             api_key,
             show,
-        }) => run_config(base_url, model, api_key, show),
+        }) => run_config(server, base_url, model, api_key, show),
         Some(Command::Guidance) => {
             println!("{}", setup::markdown::guidance());
             Ok(())
@@ -152,16 +158,23 @@ fn main() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn run_config(
+    server: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
     show: bool,
 ) -> anyhow::Result<()> {
+    // Checked before anything is read or written; the error lists the valid types.
+    let server = server
+        .map(|s| s.parse::<ServerKind>())
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("llm-bridge config: {e}"))?;
     let args = ConfigArgs {
         edits: LlmEdits {
             base_url,
             model,
             api_key,
+            server,
         },
         show,
         interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),

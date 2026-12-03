@@ -11,6 +11,7 @@ pub mod prompt;
 pub mod report;
 pub mod sandbox;
 pub mod server;
+pub mod server_kind;
 pub mod store;
 #[cfg(test)]
 pub mod testing;

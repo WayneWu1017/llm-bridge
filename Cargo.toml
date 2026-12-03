@@ -1,6 +1,6 @@
 [package]
 name = "llm-bridge"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "MCP server that delegates coding tasks to a local LLM to save cloud quota"
 repository = "https://github.com/WayneWu1017/llm-bridge"

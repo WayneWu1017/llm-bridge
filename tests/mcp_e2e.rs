@@ -30,6 +30,11 @@ fn tool_call_response(id: &str, name: &str, args: serde_json::Value) -> serde_js
 }
 
 async fn start() -> Harness {
+    start_with("").await
+}
+
+/// `extra_llm`: more `[llm]` lines for the config file (e.g. `server = "ollama"`).
+async fn start_with(extra_llm: &str) -> Harness {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
@@ -66,7 +71,7 @@ async fn start() -> Harness {
     std::fs::write(
         &config,
         format!(
-            "[llm]\nbase_url = \"{}/v1\"\n\n[codegraph]\ncommand = \"off\"\n",
+            "[llm]\nbase_url = \"{}/v1\"\n{extra_llm}\n\n[codegraph]\ncommand = \"off\"\n",
             mock.uri()
         ),
     )
@@ -215,6 +220,22 @@ async fn e2e_bridge_status_reports_model() {
 }
 
 #[tokio::test]
+async fn e2e_bridge_status_shows_what_is_sent() {
+    let h = start().await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(
+        t.contains("sends: reasoning_effort=yes, thinking_budget=yes"),
+        "{t}"
+    );
+    let h = start_with("server = \"ollama\"").await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(
+        t.contains("sends: reasoning_effort=no, thinking_budget=no"),
+        "{t}"
+    );
+}
+
+#[tokio::test]
 async fn e2e_delegate_accepts_new_params() {
     let h = start().await;
     let root = h.project.path().to_string_lossy().into_owned();
@@ -239,6 +260,62 @@ async fn e2e_delegate_accepts_new_params() {
     for b in chats {
         assert_eq!(b["reasoning_effort"], "low", "{b}");
         assert_eq!(b["stream"], true, "{b}");
+    }
+}
+
+/// Delegates a task with `reasoning: "low"`; returns the report and every chat request body.
+async fn delegate_low(h: &Harness) -> (String, Vec<serde_json::Value>) {
+    let root = h.project.path().to_string_lossy().into_owned();
+    let r = call(
+        h,
+        "delegate_task",
+        json!({"project_root": root, "task": "change hello to bye", "wait_secs": 30,
+               "reasoning": "low"}),
+    )
+    .await;
+    let report = text(&r);
+    assert!(report.contains("status: success"), "{report}");
+    let chats: Vec<serde_json::Value> = h
+        ._mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/chat/completions"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert!(!chats.is_empty());
+    (report, chats)
+}
+
+#[tokio::test]
+async fn e2e_strata_requests_keep_reasoning_fields() {
+    let h = start().await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        assert_eq!(b["reasoning_effort"], "low", "{b}");
+        assert_eq!(b["thinking_budget"], 4096, "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_ollama_requests_carry_no_reasoning_fields() {
+    let h = start_with("server = \"ollama\"").await;
+    let (report, chats) = delegate_low(&h).await;
+    assert!(report.contains("reasoning default"), "{report}");
+    for b in chats {
+        assert!(b.get("reasoning_effort").is_none(), "{b}");
+        assert!(b.get("thinking_budget").is_none(), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_ollama_override_sends_effort_only() {
+    let h = start_with("server = \"ollama\"\nsend_reasoning_effort = true").await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        assert_eq!(b["reasoning_effort"], "low", "{b}");
+        assert!(b.get("thinking_budget").is_none(), "{b}");
     }
 }
 

@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::CodegraphPool;
-use crate::config::{Config, Limits, ProjectConfig};
+use crate::config::{Config, Limits, LlmConfig, ProjectConfig};
 use crate::harness::{Resume, TaskInput, run_task};
 use crate::llm::ChatBackend;
 use crate::progress::{Phase, Progress, ProgressSink};
@@ -95,6 +95,25 @@ pub fn effective_thinking_budget(effort: Option<&str>, config_budget: u32) -> Op
     (config_budget > 0 && matches!(effort, Some("low" | "medium"))).then_some(config_budget)
 }
 
+/// The `(reasoning_effort, thinking_budget)` to put on this task's requests. `requested`
+/// is the level the task asked for (or, for `continue_task`, the level saved with it).
+/// The level always follows the config; whether it is *sent* follows the server kind and
+/// the `send_*` overrides. The budget depends on the level, not on whether the effort is sent.
+pub fn request_fields(llm: &LlmConfig, requested: Option<&str>) -> (Option<String>, Option<u32>) {
+    let level = effective_reasoning(requested, &llm.reasoning_effort);
+    let budget = if llm.sends_thinking_budget() {
+        effective_thinking_budget(level.as_deref(), llm.thinking_budget)
+    } else {
+        None
+    };
+    let effort = if llm.sends_reasoning_effort() {
+        level
+    } else {
+        None
+    };
+    (effort, budget)
+}
+
 #[derive(Clone)]
 pub struct TaskManager {
     inner: Arc<Inner>,
@@ -171,6 +190,11 @@ impl TaskManager {
         }
     }
 
+    /// The `[llm]` settings this manager runs with.
+    pub fn llm_config(&self) -> &LlmConfig {
+        &self.inner.config.llm
+    }
+
     /// Change how long a stale heartbeat is watched before a task counts as dead (tests).
     pub fn with_stale_confirm(mut self, confirm: Duration) -> Self {
         Arc::get_mut(&mut self.inner)
@@ -229,6 +253,8 @@ impl TaskManager {
                 },
             )
             .map_err(|e| e.to_string())?;
+        let (send_effort, send_budget) =
+            request_fields(&self.inner.config.llm, req.reasoning.as_deref());
         let input = TaskInput {
             id: id.clone(),
             project_root: root.clone(),
@@ -236,11 +262,8 @@ impl TaskManager {
             files: req.files,
             verify,
             verify_env: resolve_env(&project),
-            thinking_budget: effective_thinking_budget(
-                reasoning_effort.as_deref(),
-                self.inner.config.llm.thinking_budget,
-            ),
-            reasoning_effort,
+            thinking_budget: send_budget,
+            reasoning_effort: send_effort,
             max_tool_calls,
             timeout_secs,
             resume: None,
@@ -325,6 +348,8 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             self.inner.store.release_run(&id, run);
             return Err(e.to_string());
         }
+        let (send_effort, send_budget) =
+            request_fields(&self.inner.config.llm, saved.reasoning_effort.as_deref());
         let input = TaskInput {
             id: id.clone(),
             project_root: root,
@@ -332,11 +357,8 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             files: saved.files,
             verify: saved.verify,
             verify_env: resolve_env(&project),
-            thinking_budget: effective_thinking_budget(
-                saved.reasoning_effort.as_deref(),
-                self.inner.config.llm.thinking_budget,
-            ),
-            reasoning_effort: saved.reasoning_effort,
+            thinking_budget: send_budget,
+            reasoning_effort: send_effort,
             max_tool_calls,
             timeout_secs,
             resume: Some(Resume {
@@ -704,8 +726,9 @@ async fn heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Limits;
+    use crate::config::{Limits, LlmConfig};
     use crate::progress::Phase;
+    use crate::server_kind::ServerKind;
     use crate::store::TaskStatus;
     use crate::testing::{ScriptedBackend, git_project, tool_turn};
     use serde_json::json;
@@ -719,11 +742,15 @@ mod tests {
     }
 
     fn env(backend: Arc<ScriptedBackend>) -> Env {
+        env_with(backend, Config::default())
+    }
+
+    fn env_with(backend: Arc<ScriptedBackend>, config: Config) -> Env {
         let data = tempfile::tempdir().unwrap();
         let store = TaskStore::new(data.path()).unwrap();
         let mgr = TaskManager::new(
             backend,
-            Config::default(),
+            config,
             store.clone(),
             CodegraphPool::new(None),
             data.path().join("logs"),
@@ -966,6 +993,139 @@ mod tests {
             Some("medium")
         );
         assert_eq!(effective_reasoning(None, ""), None);
+    }
+
+    fn llm(server: ServerKind) -> LlmConfig {
+        LlmConfig {
+            server,
+            ..LlmConfig::default()
+        }
+    }
+
+    fn fields(llm: &LlmConfig, requested: Option<&str>) -> (Option<String>, Option<u32>) {
+        request_fields(llm, requested)
+    }
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn request_fields_rules() {
+        let strata = llm(ServerKind::Strata);
+        assert_eq!(fields(&strata, Some("low")), (some("low"), Some(4096)));
+        assert_eq!(fields(&strata, None), (some("medium"), Some(4096)));
+        assert_eq!(fields(&strata, Some("high")), (some("high"), None));
+        assert_eq!(fields(&strata, Some("none")), (some("none"), None));
+        let no_cap = LlmConfig {
+            thinking_budget: 0,
+            ..strata.clone()
+        };
+        assert_eq!(fields(&no_cap, Some("low")), (some("low"), None));
+
+        let ollama = llm(ServerKind::Ollama);
+        assert_eq!(fields(&ollama, Some("low")), (None, None));
+        let effort_on = LlmConfig {
+            send_reasoning_effort: Some(true),
+            ..ollama.clone()
+        };
+        assert_eq!(fields(&effort_on, Some("low")), (some("low"), None));
+        let budget_on = LlmConfig {
+            send_thinking_budget: Some(true),
+            ..ollama.clone()
+        };
+        assert_eq!(fields(&budget_on, Some("low")), (None, Some(4096)));
+        let effort_off = LlmConfig {
+            send_reasoning_effort: Some(false),
+            ..strata.clone()
+        };
+        assert_eq!(fields(&effort_off, Some("low")), (None, Some(4096)));
+    }
+
+    #[test]
+    fn override_cannot_send_an_empty_reasoning_effort() {
+        let cfg = LlmConfig {
+            send_reasoning_effort: Some(true),
+            reasoning_effort: String::new(),
+            ..llm(ServerKind::Ollama)
+        };
+        assert_eq!(fields(&cfg, None), (None, None));
+        assert_eq!(fields(&cfg, Some("low")), (some("low"), None));
+    }
+
+    #[tokio::test]
+    async fn delegate_on_ollama_sends_no_reasoning_fields() {
+        let b = Arc::new(ScriptedBackend::new(edit_and_finish()));
+        let e = env_with(
+            b.clone(),
+            Config {
+                llm: llm(ServerKind::Ollama),
+                ..Config::default()
+            },
+        );
+        let p = git_project();
+        let id = e
+            .mgr
+            .delegate(DelegateRequest {
+                reasoning: some("low"),
+                ..req(p.path())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            e.mgr.wait(&id, 5).await.unwrap().status,
+            TaskStatus::Success
+        );
+        assert!(!b.efforts.lock().unwrap().is_empty());
+        assert!(b.efforts.lock().unwrap().iter().all(Option::is_none));
+        assert!(b.budgets.lock().unwrap().iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn continue_after_switching_server_follows_the_current_config() {
+        let b = Arc::new(ScriptedBackend::new(vec![tool_turn(
+            "read_file",
+            json!({"path": "src/a.txt"}),
+        )]));
+        let e = env(b.clone());
+        let p = git_project();
+        let id = e
+            .mgr
+            .delegate(DelegateRequest {
+                reasoning: some("low"),
+                ..limited(p.path(), 1)
+            })
+            .await
+            .unwrap();
+        assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+        assert_eq!(b.efforts.lock().unwrap()[0], some("low"));
+        assert_eq!(b.budgets.lock().unwrap()[0], Some(4096));
+
+        let b2 = Arc::new(ScriptedBackend::new(vec![
+            edit_turn("hello", "bye"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]));
+        let ollama = TaskManager::new(
+            b2.clone(),
+            Config {
+                llm: llm(ServerKind::Ollama),
+                ..Config::default()
+            },
+            e.store.clone(),
+            CodegraphPool::new(None),
+            e._data.path().join("logs"),
+        );
+        ollama.continue_task(cont(&id, Some(5))).await.unwrap();
+        assert_eq!(
+            ollama.wait(&id, 5).await.unwrap().status,
+            TaskStatus::Success
+        );
+        assert!(!b2.efforts.lock().unwrap().is_empty());
+        assert!(b2.efforts.lock().unwrap().iter().all(Option::is_none));
+        assert!(b2.budgets.lock().unwrap().iter().all(Option::is_none));
+        // The saved level is not filtered, so switching back still has it.
+        let saved = e.store.load_input(&id).unwrap().unwrap();
+        assert_eq!(saved.reasoning_effort, some("low"));
     }
 
     fn edit_turn(from: &str, to: &str) -> Result<crate::llm::ChatOutcome, crate::llm::LlmError> {

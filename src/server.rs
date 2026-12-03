@@ -35,7 +35,8 @@ pub struct DelegateParams {
     pub wait_secs: Option<u64>,
     /// How long the local model thinks before acting. "low" for small, fully specified
     /// changes; "medium" (default) otherwise; "high" only for tricky logic. Avoid "none":
-    /// in tests it made noticeably more mistakes.
+    /// in tests it made noticeably more mistakes. Ignored when the local server does not
+    /// accept this field.
     #[serde(default)]
     pub reasoning: Option<Reasoning>,
     /// Tool-call budget for this task (default and maximum: the server's limit, 40).
@@ -258,8 +259,9 @@ impl Bridge {
             format!("active tasks:\n{}", lines.join("\n"))
         };
         ok(format!(
-            "local model: {}\n{reach}\n{tasks}",
-            self.llm.base_url()
+            "local model: {}\n{}\n{reach}\n{tasks}",
+            self.llm.base_url(),
+            self.manager.llm_config().sends_line()
         ))
     }
 

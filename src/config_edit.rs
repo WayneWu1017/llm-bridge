@@ -4,6 +4,7 @@
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::init::edit_toml::{keep_eol, parse};
+use crate::server_kind::ServerKind;
 
 /// The values to write; `None` leaves a key as it is.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -11,11 +12,15 @@ pub struct LlmEdits {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub server: Option<ServerKind>,
 }
 
 impl LlmEdits {
     pub fn is_empty(&self) -> bool {
-        self.base_url.is_none() && self.model.is_none() && self.api_key.is_none()
+        self.base_url.is_none()
+            && self.model.is_none()
+            && self.api_key.is_none()
+            && self.server.is_none()
     }
 }
 
@@ -69,6 +74,9 @@ pub fn apply_llm_edits(existing: Option<&str>, edits: &LlmEdits) -> Result<Strin
     if let Some(v) = api_key {
         set_str(table, "api_key", v);
     }
+    if let Some(kind) = edits.server {
+        set_str(table, "server", kind.as_str());
+    }
     Ok(format!("{bom}{}", keep_eol(body, doc.to_string())))
 }
 
@@ -90,7 +98,43 @@ mod tests {
             base_url: base_url.map(String::from),
             model: model.map(String::from),
             api_key: api_key.map(String::from),
+            server: None,
         }
+    }
+
+    fn server_edit(kind: ServerKind) -> LlmEdits {
+        LlmEdits {
+            server: Some(kind),
+            ..LlmEdits::default()
+        }
+    }
+
+    #[test]
+    fn server_is_written() {
+        let out = apply_llm_edits(None, &server_edit(ServerKind::Ollama)).unwrap();
+        assert_eq!(llm(&out)["server"].as_str(), Some("ollama"));
+    }
+
+    #[test]
+    fn server_only_edit_is_not_empty() {
+        assert!(!server_edit(ServerKind::Vllm).is_empty());
+    }
+
+    #[test]
+    fn existing_server_line_keeps_its_comment() {
+        let existing = "[llm]\nserver = \"strata\" # mine\n";
+        let out = apply_llm_edits(Some(existing), &server_edit(ServerKind::Ollama)).unwrap();
+        assert!(out.contains("server = \"ollama\" # mine"), "{out}");
+    }
+
+    #[test]
+    fn crlf_and_bom_file_keeps_format_with_server() {
+        let existing = "\u{feff}[llm]\r\nmodel = \"x\"\r\n";
+        let out = apply_llm_edits(Some(existing), &server_edit(ServerKind::Llamacpp)).unwrap();
+        assert!(out.starts_with('\u{feff}'), "{out:?}");
+        assert_eq!(out.matches('\u{feff}').count(), 1);
+        assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
+        assert!(out.contains("server = \"llamacpp\""), "{out:?}");
     }
 
     fn llm(text: &str) -> toml_edit::Table {

@@ -3,13 +3,22 @@
 # Linux:   ~/.config/llm-bridge/config.toml
 
 [llm]
-base_url = "http://127.0.0.1:47831/v1"   # Strata, or any OpenAI-compatible server
+# Which kind of server this is: "strata" (default), "ollama", "llamacpp", "lmstudio", "vllm"
+# or "other". `llm-bridge config` sets it and the matching base_url. Only Strata has been
+# tested; the other kinds are not sent reasoning_effort / thinking_budget unless you say so below.
+# server = "strata"
+base_url = "http://127.0.0.1:47831/v1"   # Strata's address; other server types have their own usual one
 model = "iq3_s"
 api_key = ""                              # sent as a Bearer token when not empty
 # How long the model thinks before acting: "none", "low", "medium" or "high".
 # Strata's own default is "high" (very slow); "medium" and "low" kept quality in tests.
 # "" = do not send the field (for servers that reject it). A task can override it.
 reasoning_effort = "medium"
+# thinking_budget = 4096   # per-turn cap on thinking tokens, sent with low/medium only; 0 = never
+# Override what the server kind sends (not set = follow the kind: Strata yes, others no).
+# Turn one on after you have tested that your server accepts it.
+# send_reasoning_effort = true
+# send_thinking_budget = true
 
 [limits]
 max_tool_calls = 40         # tool calls per task before giving up (old name: max_tool_rounds)

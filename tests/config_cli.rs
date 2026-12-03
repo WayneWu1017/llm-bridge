@@ -213,3 +213,150 @@ fn show_with_no_file_prints_defaults() {
     assert!(stdout.contains("model: iq3_s"), "{stdout}");
     assert!(!cfg.exists());
 }
+
+fn write_cfg(cfg: &Path, body: &str) {
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(cfg, body).unwrap();
+}
+
+const DEAD: &str = "http://127.0.0.1:9/v1";
+
+#[test]
+fn server_flag_is_written_and_shown() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "ollama", "--base-url", DEAD]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert!(
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("server = \"ollama\"")
+    );
+    let shown = text(&run(&cfg, &["config", "--show"])).0;
+    assert!(shown.contains("server: ollama"), "{shown}");
+    assert!(
+        shown.contains("sends: reasoning_effort=no, thinking_budget=no"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn show_without_server_key_says_strata() {
+    let (_d, cfg) = tmp();
+    let shown = text(&run(&cfg, &["config", "--show"])).0;
+    assert!(shown.contains("server: strata"), "{shown}");
+    assert!(
+        shown.contains("sends: reasoning_effort=yes, thinking_budget=yes"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn changing_type_resets_base_url() {
+    let (_d, cfg) = tmp();
+    write_cfg(&cfg, "[llm]\nbase_url = \"http://10.0.0.5:47831/v1\"\n");
+    let out = run(&cfg, &["config", "--server", "ollama"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        after.contains("base_url = \"http://127.0.0.1:11434/v1\""),
+        "{after}"
+    );
+    assert!(stdout.contains("http://127.0.0.1:11434/v1"), "{stdout}");
+}
+
+#[test]
+fn explicit_base_url_beats_the_type_default() {
+    let (_d, cfg) = tmp();
+    write_cfg(&cfg, "[llm]\nbase_url = \"http://10.0.0.5:47831/v1\"\n");
+    let out = run(
+        &cfg,
+        &[
+            "config",
+            "--server",
+            "ollama",
+            "--base-url",
+            "http://10.0.0.9:11434/v1",
+        ],
+    );
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("http://10.0.0.9:11434/v1"), "{after}");
+}
+
+#[test]
+fn same_type_keeps_a_custom_base_url() {
+    let (_d, cfg) = tmp();
+    write_cfg(
+        &cfg,
+        "[llm]\nserver = \"ollama\"\nbase_url = \"http://10.0.0.5:11434/v1\"\n",
+    );
+    let out = run(&cfg, &["config", "--server", "ollama"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("http://10.0.0.5:11434/v1"), "{after}");
+}
+
+#[test]
+fn other_without_base_url_errors_and_writes_nothing() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "other"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("--base-url"), "{stderr}");
+    assert!(!cfg.exists());
+}
+
+#[test]
+fn other_with_base_url_is_written() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "other", "--base-url", DEAD]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("server = \"other\""), "{after}");
+    assert!(after.contains(DEAD), "{after}");
+}
+
+#[test]
+fn invalid_server_flag_exits_1_and_writes_nothing() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "nope"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("ollama"), "{stderr}");
+    assert!(!cfg.exists());
+}
+
+#[test]
+fn invalid_server_in_the_file_is_an_error() {
+    let (_d, cfg) = tmp();
+    write_cfg(&cfg, "[llm]\nserver = \"Ollama\"\n");
+    let out = run(&cfg, &["config", "--show"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("config.toml"), "{stderr}");
+    assert!(stderr.contains("llamacpp"), "{stderr}");
+}
+
+#[test]
+fn saving_prints_the_restart_reminder() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--model", "m"]);
+    assert!(text(&out).0.contains("重開"), "{:?}", text(&out));
+}
+
+#[test]
+fn config_never_writes_the_override_keys() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "ollama", "--base-url", DEAD]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    for key in [
+        "send_reasoning_effort",
+        "send_thinking_budget",
+        "reasoning_effort",
+        "thinking_budget",
+    ] {
+        assert!(!after.contains(key), "{key} in {after}");
+    }
+}

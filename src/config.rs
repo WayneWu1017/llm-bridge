@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::server_kind::ServerKind;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -25,6 +27,35 @@ pub struct LlmConfig {
     /// `low` or `medium` effort (a cap on high effort cuts its reasoning mid-way and
     /// hurts quality). 0 = never send it.
     pub thinking_budget: u32,
+    /// Which kind of server this is; decides the default address and which fields to send.
+    pub server: ServerKind,
+    /// Overrides the server kind's table: send `reasoning_effort` (true) or never (false).
+    pub send_reasoning_effort: Option<bool>,
+    /// Same for `thinking_budget`.
+    pub send_thinking_budget: Option<bool>,
+}
+
+impl LlmConfig {
+    /// Whether this server gets `reasoning_effort` (the override, else the kind's table).
+    pub fn sends_reasoning_effort(&self) -> bool {
+        self.send_reasoning_effort
+            .unwrap_or(self.server.caps().reasoning_effort)
+    }
+
+    pub fn sends_thinking_budget(&self) -> bool {
+        self.send_thinking_budget
+            .unwrap_or(self.server.caps().thinking_budget)
+    }
+
+    /// One line for `config --show` and `bridge_status`.
+    pub fn sends_line(&self) -> String {
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+        format!(
+            "sends: reasoning_effort={}, thinking_budget={}",
+            yes_no(self.sends_reasoning_effort()),
+            yes_no(self.sends_thinking_budget())
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +84,9 @@ impl Default for LlmConfig {
             api_key: String::new(),
             reasoning_effort: "medium".into(),
             thinking_budget: 4096,
+            server: ServerKind::Strata,
+            send_reasoning_effort: None,
+            send_thinking_budget: None,
         }
     }
 }
@@ -146,6 +180,62 @@ mod tests {
         assert_eq!(c.limits.request_timeout_secs, 600);
         assert_eq!(c.codegraph.command, "");
         assert_eq!(c.llm.reasoning_effort, "medium");
+    }
+
+    fn load_llm(body: &str) -> anyhow::Result<LlmConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, body).unwrap();
+        Config::load_from(&p).map(|c| c.llm)
+    }
+
+    #[test]
+    fn server_defaults_to_strata() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Config::load_from(&dir.path().join("nope.toml"))
+            .unwrap()
+            .llm;
+        for llm in [missing, load_llm("[llm]\nmodel = \"x\"\n").unwrap()] {
+            assert_eq!(llm.server, ServerKind::Strata);
+            assert_eq!(llm.send_reasoning_effort, None);
+            assert_eq!(llm.send_thinking_budget, None);
+            assert!(llm.sends_reasoning_effort());
+            assert!(llm.sends_thinking_budget());
+        }
+    }
+
+    #[test]
+    fn server_ollama_sends_nothing_by_default() {
+        let llm = load_llm("[llm]\nserver = \"ollama\"\n").unwrap();
+        assert!(!llm.sends_reasoning_effort());
+        assert!(!llm.sends_thinking_budget());
+        assert_eq!(
+            llm.sends_line(),
+            "sends: reasoning_effort=no, thinking_budget=no"
+        );
+        assert_eq!(
+            LlmConfig::default().sends_line(),
+            "sends: reasoning_effort=yes, thinking_budget=yes"
+        );
+    }
+
+    #[test]
+    fn overrides_win_both_ways() {
+        let on = load_llm("[llm]\nserver = \"ollama\"\nsend_reasoning_effort = true\n").unwrap();
+        assert!(on.sends_reasoning_effort());
+        assert!(!on.sends_thinking_budget());
+        let off = load_llm("[llm]\nsend_thinking_budget = false\n").unwrap();
+        assert!(off.sends_reasoning_effort());
+        assert!(!off.sends_thinking_budget());
+    }
+
+    #[test]
+    fn unknown_server_is_an_error_naming_file_and_values() {
+        let err = load_llm("[llm]\nserver = \"nope\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(err.contains("llamacpp"), "{err}");
     }
 
     #[test]

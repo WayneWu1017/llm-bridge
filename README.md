@@ -54,17 +54,18 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 
 ## 設定
 
-不放設定檔就用預設值，預設會連 `http://127.0.0.1:47831/v1`、model `iq3_s`。每台電腦不一樣的三個值（`base_url`、`model`、`api_key`）用 `llm-bridge config` 設定，不必手改 toml：
+不放設定檔就用預設值，預設會連 Strata 的 `http://127.0.0.1:47831/v1`、model `iq3_s`。每台電腦不一樣的四個值（server 類型 `server`、`base_url`、`api_key`、`model`）用 `llm-bridge config` 設定，不必手改 toml：
 
 ```bash
-llm-bridge config                       # 在終端機裡依序問，直接按 Enter 就保留目前的值
+llm-bridge config                       # 在終端機裡依序問 server 類型 → base_url → API key → model，直接按 Enter 就保留目前的值
+llm-bridge config --server ollama       # 換 server 類型：base_url 會一併重設成該類型的預設位址（要用別的位址就加 --base-url）
 llm-bridge config --base-url http://100.64.0.5:47831/v1 --model iq3_s --api-key KEY
                                         # 帶旗標就不問，只寫給的值（腳本用）；--api-key "" 清除
                                         # 注意：api key 寫在指令列會留在 shell 歷史裡；自己用就走上面的互動模式（輸入時不回顯）
-llm-bridge config --show                # 顯示目前生效的值和設定檔位置（api key 只顯示有沒有設定）
+llm-bridge config --show                # 顯示目前生效的值和設定檔位置（api key 只顯示有沒有設定），以及實際會送哪些推理欄位
 ```
 
-它只改全域設定檔 `[llm]` 的這三個鍵，檔案裡的註解和其他設定都保留。寫完會對 `<base_url>/models` 試連一次：連不上只警告，值照樣存。`limits`、`reasoning_effort` 等其他設定要手動編輯（見下面的範例檔）。
+它只改全域設定檔 `[llm]` 的這四個鍵，檔案裡的註解和其他設定都保留。互動模式問 model 之前會先向 server 查一次模型清單當提示。寫完會對 `<base_url>/models` 試連一次：連不上只警告，值照樣存。`limits`、`reasoning_effort` 等其他設定要手動編輯（見下面的範例檔）。**換 server 後，已經開著的 Claude Code / Codex 要重開才會用新設定。**
 
 | | Windows | Linux |
 |---|---|---|
@@ -92,6 +93,32 @@ verify = "cd mobile && flutter test"
 PATH = 'C:\Users\me\flutter\bin;${PATH}'   # 單引號：反斜線照字面
 ```
 
+## 接其他 server
+
+llm-bridge 講的是 OpenAI 相容 API，Strata 以外的 server 也可以接：`llm-bridge config` 選 server 類型就會套用該類型的預設位址，並決定要不要送 `reasoning_effort` 和 `thinking_budget`（見下一節）。**只有 Strata 是實測過的**；其他類型的行為都還沒測，表裡寫「待測」。
+
+| 類型 | 預設位址 | reasoning_effort | thinking_budget | 測試狀態 | 注意 |
+|---|---|---|---|---|---|
+| `strata` | `http://127.0.0.1:47831/v1` | 送 | 送 | 實測 | — |
+| `ollama` | `http://127.0.0.1:11434/v1` | 不送 | 不送 | 待測；文件說支援 `reasoning_effort` | api key 會被忽略 |
+| `llamacpp` | `http://127.0.0.1:8080/v1` | 不送 | 不送 | 待測；`reasoning_effort` 是否生效看版本 | **啟動要加 `--jinja`，否則 tool calling 不能用**；預設埠以 `llama-server --help` 為準 |
+| `lmstudio` | `http://127.0.0.1:1234/v1` | 不送 | 不送 | 待測 | tool use 要 LM Studio 0.3.6 以上 |
+| `vllm` | `http://127.0.0.1:8000/v1` | 不送 | 不送 | 待測 | 啟動時要開 tool calling 和對應的 parser |
+| `other` | 無（必須自己填） | 不送 | 不送 | 待測 | 嚴格的 server（例如 OpenAI 官方）只接受特定模型的 `reasoning_effort` |
+
+沒有 `server` 這個鍵的舊設定檔等於 `strata`，送出去的請求跟以前一樣。
+
+「不送」是因為沒把握，不是因為確定不行。你測過自己的 server 吃某個欄位之後，在 `[llm]` 加：
+
+```toml
+send_reasoning_effort = true   # 或 false；不設就照上表
+send_thinking_budget = true
+```
+
+這兩個鍵只決定「送不送」；送什麼值仍由 `reasoning_effort`、`thinking_budget` 和任務的 `reasoning` 決定，而 `reasoning_effort = ""`、`thinking_budget = 0` 照舊表示不送。雲端 agent 在 `delegate_task` 傳的 `reasoning` 在不送的 server 上會被忽略；報告裡的 `local model: reasoning default` 就代表這次沒有送這個欄位。`bridge_status` 和 `llm-bridge config --show` 的 `sends:` 那行會顯示目前實際會送哪些欄位。
+
+測過任何一種（不管能不能用），歡迎回報結果，表格會跟著更新。
+
 ## thinking 等級（速度與品質）
 
 Strata 預設會讓模型想到最長（等同 `high`），有時候光是決定下一步要做什麼，就要想好幾分鐘。llm-bridge 預設送 `reasoning_effort = "medium"`。在全域設定的 `[llm]` 可以改，雲端 agent 也可以在每次 `delegate_task` 用 `reasoning` 參數個別指定。
@@ -107,7 +134,7 @@ Strata 預設會讓模型想到最長（等同 `high`），有時候光是決定
 
 `none` 錯得比較多，不建議使用。
 
-**每輪 thinking 上限。** `[llm]` 的 `thinking_budget`（預設 4096，`0` 表示不送）會在 `low` 或 `medium` 時一起送出，作用是擋住模型想到停不下來的情況：實測 `low` 有一次單題輸出 24.8k tokens、花了 437 秒。它不會送給 `high` 或 `none`，也沒有開放給雲端設定，因為只設上限、不降低 effort 時，模型照 `high` 的節奏想到一半被切斷，結果更差（6 次只有 2 次全對）。真實任務一輪的 reasoning 平均只有 500 多 tokens，這個上限平常碰不到，reasoning 佔輸出的比例主要取決於輪數。**升級注意：** 舊的設定檔沒有寫 `reasoning_effort` 時也會套用 `medium`。想維持舊行為就設成 `"high"`；server 不接受這個欄位時設成 `""`，就不會送出。
+**每輪 thinking 上限。** `[llm]` 的 `thinking_budget`（預設 4096，`0` 表示不送）會在 `low` 或 `medium` 時一起送出，作用是擋住模型想到停不下來的情況：實測 `low` 有一次單題輸出 24.8k tokens、花了 437 秒。它不會送給 `high` 或 `none`，也沒有開放給雲端設定，因為只設上限、不降低 effort 時，模型照 `high` 的節奏想到一半被切斷，結果更差（6 次只有 2 次全對）。真實任務一輪的 reasoning 平均只有 500 多 tokens，這個上限平常碰不到，reasoning 佔輸出的比例主要取決於輪數。**升級注意：** 舊的設定檔沒有寫 `reasoning_effort` 時也會套用 `medium`。想維持舊行為就設成 `"high"`。Strata 以外的 server 預設就不送這個欄位，見「接其他 server」。
 
 請求一律以串流方式送出。Strata 的代理會切斷超過 5 分鐘的非串流請求，回傳 HTTP 502；改用串流後，長時間的回答也不受影響。`request_timeout_secs` 現在的意思是「模型多久沒送任何資料就放棄」。
 
@@ -266,7 +293,7 @@ codegraph 執行檔會自動偵測：先找 PATH，再找 Windows 的 `%LOCALAPP
 
 ## 疑難排解
 
-- 先呼叫 `bridge_status`，確認 Strata 連得上。
+- 先呼叫 `bridge_status`，確認 server 連得上。
 - log 在資料目錄的 `logs/llm-bridge.log`。每個任務另外有一份 `logs/<task_id>.jsonl`，記錄每一輪的工具呼叫、token 數和 `cache_n`。
 - 想看更詳細的 log：設定環境變數 `LLM_BRIDGE_LOG=debug`。
 
