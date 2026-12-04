@@ -13,7 +13,9 @@ pub fn guidance() -> String {
         "",
         "This project has the `llm-bridge` MCP server. It hands coding work to a local model so the cloud quota is spent on thinking, not typing.",
         "",
-        "- **Delegate proactively** with `delegate_task` whenever a piece of work is clear and local: adding a function, writing or extending tests, changes that follow an existing pattern, small refactors, fixing a bug with a concrete error message. Do not wait to be asked.",
+        "- **Delegate proactively** with `delegate_task` when a piece of work is clear, local and big enough to be worth the round trip: a new module, a long test suite, repetitive changes that follow an existing pattern, a bug with a concrete error message that needs a compile-and-fix loop. Do not wait to be asked.",
+        "- **Do not delegate small edits.** A change of roughly 40 lines or less is cheaper to make yourself: writing the task, waiting and reading the report costs more than one `edit_file`. The best fit is one task with a clear interface, 300+ lines of output, or many repetitive tests.",
+        "- **One task, not two.** Do not split test and implementation into two delegations (red, then green) unless you must inspect the failing state. Hand over both together with a `max_tool_calls` large enough to finish.",
         "- Write `task` with a clear definition of done, and list the files or symbols you already know in `files`.",
         "- Keep for yourself: clarifying requirements, architecture and design decisions, large cross-cutting changes, judgment calls, and the final review.",
         "- Size each task: pass `reasoning: \"low\"` for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`. Set `max_tool_calls` to 15 for a change in a single file, and 30–40 (the default is 40) when several files are involved or it has to read a few files before editing.",
@@ -234,6 +236,8 @@ mod tests {
             "llm-bridge wait <id1> <id2>",
             "continue_task",
             "30–40",
+            "Do not delegate small edits",
+            "One task, not two",
         ] {
             assert!(g.contains(word), "{word}");
         }
