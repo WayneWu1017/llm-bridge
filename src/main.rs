@@ -292,8 +292,10 @@ async fn serve() -> anyhow::Result<()> {
     );
     let codegraph = detect_command(&config.codegraph);
     tracing::info!(
+        server = config.llm.server.as_str(),
         base_url = %config.llm.base_url,
         model = %config.llm.model,
+        sends = %config.llm.sends_line(),
         codegraph = ?codegraph,
         "llm-bridge starting"
     );

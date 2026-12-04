@@ -130,6 +130,24 @@ pub fn prompt_connection(
 /// At most this many model names are listed as a hint.
 const MAX_MODELS_SHOWN: usize = 20;
 
+/// The model names, comma separated; past `MAX_MODELS_SHOWN` only the first ones and the total.
+fn capped_names(models: &[String]) -> String {
+    let shown = models
+        .iter()
+        .take(MAX_MODELS_SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if models.len() > MAX_MODELS_SHOWN {
+        format!(
+            "{shown}…（共 {} 個，只列前 {MAX_MODELS_SHOWN} 個）",
+            models.len()
+        )
+    } else {
+        shown
+    }
+}
+
 /// Ask for the model. `models` is what the server's `/models` listed (None: could not be
 /// asked). `type_changed` turns on the warning for a current model the server does not
 /// list. Enter and the end of input keep the current model (`None`).
@@ -141,21 +159,7 @@ pub fn prompt_model(
     out: &mut dyn Write,
 ) -> std::io::Result<Option<String>> {
     if let Some(models) = models.filter(|m| !m.is_empty()) {
-        let shown = models
-            .iter()
-            .take(MAX_MODELS_SHOWN)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        if models.len() > MAX_MODELS_SHOWN {
-            writeln!(
-                out,
-                "server 上的模型（共 {} 個，只列前 {MAX_MODELS_SHOWN} 個）: {shown}",
-                models.len()
-            )?;
-        } else {
-            writeln!(out, "server 上的模型: {shown}")?;
-        }
+        writeln!(out, "server 上的模型: {}", capped_names(models))?;
         if type_changed && !models.iter().any(|m| m == current_model) {
             writeln!(
                 out,
@@ -265,12 +269,12 @@ fn resolve_server_edit(
         Some(url) => {
             edits.base_url = Some(url.to_string());
             Ok(Some(format!(
-                "server 類型改成 {}：base_url 重設為 {url}（要用別的位址請加 --base-url）",
+                "server 類型改成 {}：base_url 重設為 {url}（要用別的位址，重跑 llm-bridge config 輸入，或加 --base-url）",
                 kind.as_str()
             )))
         }
         None => Err(format!(
-            "server 類型 {} 沒有預設位址，請用 --base-url 指定",
+            "server 類型 {} 沒有預設位址：請給 base_url（互動模式輸入，或加 --base-url）",
             kind.as_str()
         )),
     }
@@ -359,10 +363,22 @@ fn hidden_prompt(question: &str) -> std::io::Result<String> {
 
 const USAGE: &str = "llm-bridge config: 沒有給任何值，而且這裡不是終端機，沒辦法問問題。
 用法：
-  llm-bridge config                      在終端機裡依序問 base_url、model、api key
+  llm-bridge config                      在終端機裡依序問 server 類型、base_url、api key、model
   llm-bridge config --server <strata|ollama|llamacpp|lmstudio|vllm|other> --base-url <URL> --model <NAME> --api-key <KEY>
                                          直接寫入給的值（可以只給其中幾個）
   llm-bridge config --show               顯示目前生效的設定";
+
+/// The config as it reads with its `[llm].server` key left out and `kind` standing in for
+/// it, when that key was the only thing wrong with the file. The old type is unknown, so
+/// the new one counts as unchanged and no address gets reset.
+fn config_without_server(path: &Path, kind: ServerKind) -> Option<Config> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut doc: toml_edit::DocumentMut = text.trim_start_matches('\u{feff}').parse().ok()?;
+    doc.get_mut("llm")?.as_table_like_mut()?.remove("server")?;
+    let mut config: Config = toml::from_str(&doc.to_string()).ok()?;
+    config.llm.server = kind;
+    Some(config)
+}
 
 /// Returns the exit code: 0 done, 1 usage or file error.
 pub async fn run(
@@ -374,8 +390,22 @@ pub async fn run(
     let current = match Config::load_from(&path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("llm-bridge config: {e}");
-            return Ok(1);
+            // `--server <type>` is the one edit that fixes a bad `server` value.
+            let repaired = args
+                .edits
+                .server
+                .filter(|_| !args.show)
+                .and_then(|kind| config_without_server(&path, kind));
+            match repaired {
+                Some(c) => {
+                    eprintln!("llm-bridge config: {e}\n（會用 --server 給的值取代）");
+                    c
+                }
+                None => {
+                    eprintln!("llm-bridge config: {e}");
+                    return Ok(1);
+                }
+            }
         }
     };
     if args.show {
@@ -427,7 +457,7 @@ pub async fn run(
     // Check with the values as they are now in the file.
     let saved = Config::load_from(&path)?;
     match check_connection(&saved.llm).await {
-        Ok(models) => writeln!(out, "reachable: yes\nmodels: {}", models.join(", "))?,
+        Ok(models) => writeln!(out, "reachable: yes\nmodels: {}", capped_names(&models))?,
         Err(why) => {
             let hint = if why.auth_rejected {
                 "值已經存檔；但 server 拒絕了這個 API key，請再跑一次 llm-bridge config 設定正確的 key。"
@@ -622,6 +652,21 @@ mod tests {
         )
         .unwrap();
         (answer, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn capped_names_lists_everything_when_short() {
+        assert_eq!(capped_names(&names(2)), "model-00, model-01");
+    }
+
+    #[test]
+    fn capped_names_stops_at_twenty_and_says_how_many() {
+        let out = capped_names(&names(25));
+        assert!(
+            out.contains("model-19") && !out.contains("model-20"),
+            "{out}"
+        );
+        assert!(out.contains("25"), "{out}");
     }
 
     fn names(n: usize) -> Vec<String> {
