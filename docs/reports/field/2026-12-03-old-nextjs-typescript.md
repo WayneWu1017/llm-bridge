@@ -2,7 +2,7 @@
 
 <!-- heptabase-card-id: fdeca19b-6ce8-4e72-a11f-5a48c7c61913 -->
 
-> 返回 [實測報告總覽](README.md) ｜ [機台規格對照表](hardware-profiles.md)
+> 返回 [實測報告總覽](README.md) ｜ [機台規格對照表](../hardware-profiles.md)
 
 - **llm-bridge 版本**：`Old`（建立於版本號制度前）
 - **測試日期**：`未記錄`
