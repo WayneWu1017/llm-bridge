@@ -1,7 +1,33 @@
 # 推論機台規格對照表（Hardware Profiles）
 
-本表僅登記負責跑地端推論引擎（Strata 等）的**推論機**硬體規格，並與 Heptabase `llm-bridge` 白板上的機台 Section 與 `機台規格對照表` 卡片維持同步（開發機僅影響專案本身的 `verify` 編譯時間，不固定列入機台對照）。
+一次測試由三件事決定：**推論機**（硬體）、**推論引擎**（軟體與版本）、**模型設定**（模型、量化與引擎設定）。三者分開登記，報告用代號引用。開發機僅影響專案本身的 `verify` 編譯時間，不固定列入機台對照。
 
-| 推論機代號 | 作業系統 | CPU | 記憶體 | GPU | 推論引擎與預設模型 |
+本頁與 Heptabase `llm-bridge` 白板上的 `機台規格對照表` 卡片維持同步。
+
+## 推論機
+
+只放硬體。
+
+| 推論機代號 | 作業系統 | CPU | 記憶體 | GPU |
+| --- | --- | --- | --- | --- |
+| `win-5060ti` | Windows 11（Build 26200, 25H2） | AMD Ryzen 7 9700X 8-Core Processor | 93.6 GB | NVIDIA GeForce RTX 5060 Ti（16,311 MiB / 16 GB VRAM） |
+
+## 推論引擎
+
+| 引擎代號 | 引擎與版本 | 位址 | 依請求換模型 | 備註 |
+| --- | --- | --- | --- | --- |
+| `strata` | Strata 桌面版 | `http://127.0.0.1:47831/v1` | 否（未載入的模型回 404；要在 Strata 介面手動換） | 版本待補 |
+| `basalt-0.7.1` | Basalt v0.7.1（Strata 的分支，Blackwell 專用引擎） | `http://127.0.0.1:8080/v1` | 是（依請求的 `model` 欄位；文件所載，尚未用 llm-bridge 實測） | Windows 上無法把模型停放在 RAM，每次換模型都重新載入 |
+
+## 模型設定
+
+| 模型代號 | 引擎 | 模型與量化 | 引擎上的名稱 | 引擎設定 | 參數量 |
 | --- | --- | --- | --- | --- | --- |
-| `win-5060ti` | Windows 11（Build 26200, 25H2） | AMD Ryzen 7 9700X 8-Core Processor | 93.6 GB | NVIDIA GeForce RTX 5060 Ti（16,311 MiB / 16 GB VRAM） | Strata（`http://127.0.0.1:47831/v1`）/ `Qwen3.8-Flash-Next IQ3_S`（`iq3_s`，`n_ctx: 262144`） |
+| `flash-next-iq3s` | `strata` | `Qwen3.8-Flash-Next IQ3_S` | `iq3_s` | `n_ctx: 262144` | 約 125B |
+| `qwen4-q4kxl` | `strata` | `Qwen4-35B-A3B UD-Q4_K_XL` | `qwen4-35b-a3b-ud-q4_k_xl` | `n_ctx: 262144` | 35B（A3B，每個 token 啟用約 3B） |
+| `qwen4-nvfp4` | `basalt-0.7.1` | `Qwen4-35B-A3B NVFP4`（`Qwen4-35B-A3B-NVFP4.basalt`） | `qwen4` | KV `int8`，`max-context: 262144` | 35B（A3B） |
+| `flash-next-iq2xs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next IQ2_XS`（`Qwen3.8-FN-UD-IQ2_XS.basalt`） | 待定 | 待補 | 待補 |
+
+## 舊報告怎麼讀
+
+2026-12-07 之前的報告只寫了推論機與模型設定，沒有獨立的引擎欄位，這些報告一律用 Strata 跑，各報告標頭的 `引擎` 與 `模型` 已依當時所寫的內容補上代號。

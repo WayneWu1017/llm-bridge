@@ -9,7 +9,8 @@
 - **技能樹／技術棧**：Python / Flutter / Go 跨端應用
 - **雲端環境**：Antigravity / Gemini 4 Hydrogen (High)
 - **推論機**：`win-5060ti`
-- **模型設定**：Strata `Qwen3.8-Flash-Next IQ3_S`（`iq3_s`，`reasoning: 未記錄`）
+- **引擎**：`strata`
+- **模型**：`flash-next-iq3s`（`reasoning: 未記錄`）
 
 ## 1. 任務執行與地端數據
 
