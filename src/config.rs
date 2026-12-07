@@ -331,9 +331,13 @@ thinking_budget = 0\n",
     fn partial_limits_keep_check_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
-        std::fs::write(&p, "[limits]
+        std::fs::write(
+            &p,
+            "[limits]
 max_tool_calls = 10
-").unwrap();
+",
+        )
+        .unwrap();
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.limits.max_tool_calls, 10);
         assert_eq!(c.limits.max_check_calls, 6);

@@ -32,6 +32,8 @@ pub struct TaskInput {
     pub verify: Option<String>,
     /// Extra environment for the verify command (the project's `[env]`, expanded).
     pub verify_env: Vec<(String, String)>,
+    /// Command behind the `run_check` tool; None = the tool is not offered.
+    pub check: Option<String>,
     /// Sent as `reasoning_effort` with every model request.
     pub reasoning_effort: Option<String>,
     /// Sent as `thinking_budget` with every model request (only with low/medium effort).
@@ -120,6 +122,17 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
             }, "required": ["summary"]}),
         ),
     ]
+}
+
+/// Definition of the `run_check` tool: no parameters, the command comes from the project.
+pub fn check_tool_def() -> ToolDef {
+    ToolDef {
+        name: "run_check".into(),
+        description: "Run the project's quick check (build / type-check) and show the errors. \
+Use it after a batch of edits, before finish. It does not replace finish."
+            .into(),
+        parameters: json!({"type": "object", "properties": {}}),
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // each is a distinct dependency of one task run
@@ -285,6 +298,9 @@ impl Run {
         started: Instant,
     ) -> TaskStatus {
         let mut tools = local_tool_defs();
+        if input.check.is_some() {
+            tools.push(check_tool_def());
+        }
         if self.codegraph.is_some() {
             tools.extend(codegraph::tool_defs());
         }
@@ -295,7 +311,10 @@ impl Run {
                 m
             }
             None => vec![
-                ChatMessage::system(system_prompt(self.codegraph.is_some())),
+                ChatMessage::system(system_prompt(
+                    self.codegraph.is_some(),
+                    input.check.is_some(),
+                )),
                 ChatMessage::user(task_message(&input.task, &input.files)),
             ],
         };
@@ -385,10 +404,12 @@ impl Run {
                 messages.push(ChatMessage::user(NUDGE));
             }
             let mut finished = None;
-            // `finish` runs after the other calls of the same batch, so their edits are verified.
+            // `run_check` and then `finish` run after the other calls of the same batch, so
+            // the check and the verify command see their edits.
             let ordered = calls
                 .iter()
-                .filter(|c| c.function.name != "finish")
+                .filter(|c| !matches!(c.function.name.as_str(), "run_check" | "finish"))
+                .chain(calls.iter().filter(|c| c.function.name == "run_check"))
                 .chain(calls.iter().filter(|c| c.function.name == "finish"));
             for call in ordered {
                 if finished.is_some() {
@@ -413,6 +434,15 @@ impl Run {
                             text
                         }
                         FinishOutcome::Retry(feedback) => feedback,
+                    }
+                } else if call.function.name == "run_check" && input.check.is_some() {
+                    self.progress.update(|p| {
+                        p.phase = Phase::Tool("run_check".into());
+                        p.last_tool = Some("run_check".into());
+                    });
+                    match self.run_check(input, limits, started, cancel).await {
+                        Some(text) => text,
+                        None => return TaskStatus::Cancelled,
                     }
                 } else {
                     let label = tool_label(&call.function.name, &call.function.arguments);
@@ -497,6 +527,38 @@ impl Run {
         } else {
             FinishOutcome::Retry(truncate_output(feedback))
         }
+    }
+
+    /// Run the project's quick check for the model; None when cancelled meanwhile.
+    /// It is not a verify attempt: `finish` still runs the real verify command.
+    async fn run_check(
+        &mut self,
+        input: &TaskInput,
+        limits: &Limits,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let Some(cmd) = input.check.as_deref() else {
+            return Some("Error: no check command is configured".into());
+        };
+        self.stats.check_calls += 1;
+        if self.stats.check_calls > limits.max_check_calls {
+            return Some(format!(
+                "Error: check limit reached ({}); fix what you know and call finish",
+                limits.max_check_calls
+            ));
+        }
+        let remaining = Duration::from_secs(input.timeout_secs)
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(10));
+        let timeout = remaining.min(Duration::from_secs(limits.check_timeout_secs));
+        let result =
+            run_verify_cancellable(cmd, self.sb.root(), timeout, cancel, &input.verify_env).await;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.stats.last_check_passed = Some(result.passed);
+        Some(check_result_text(&result))
     }
 
     /// Run the verify command once and record it; None when cancelled meanwhile.
@@ -605,6 +667,22 @@ enum FinishOutcome {
     Retry(String),
 }
 
+/// What the model sees after `run_check`.
+fn check_result_text(r: &VerifyResult) -> String {
+    let text = if r.passed {
+        "check passed".to_string()
+    } else if r.timed_out {
+        "check timed out; narrow what you changed, or call finish".to_string()
+    } else {
+        let why = match r.exit_code {
+            Some(code) => format!("exit {code}"),
+            None => "no exit code".to_string(),
+        };
+        format!("check failed ({why}):\n{}", r.tail)
+    };
+    truncate_output(text)
+}
+
 /// `name path` when the call has a string `path` argument, else just `name`.
 fn tool_label(name: &str, raw_args: &str) -> String {
     let path = serde_json::from_str::<serde_json::Value>(raw_args)
@@ -666,6 +744,7 @@ mod tests {
             files: vec!["src/a.txt".into()],
             verify: verify.map(String::from),
             verify_env: Vec::new(),
+            check: None,
             reasoning_effort: None,
             thinking_budget: None,
             max_tool_calls: 40,
@@ -1170,6 +1249,210 @@ mod tests {
             "bye\n"
         );
         assert!(out.report.contains("changed: src/a.txt"));
+    }
+
+    /// A check command that passes only when `src/a.txt` contains `bye`.
+    fn check_wants_bye() -> &'static str {
+        if cfg!(windows) {
+            r"findstr bye src\a.txt >nul"
+        } else {
+            "grep -q bye src/a.txt"
+        }
+    }
+
+    /// Appends a line to `calls.log` on every run, then exits 0.
+    fn check_counts_calls() -> &'static str {
+        if cfg!(windows) {
+            "echo x>> calls.log"
+        } else {
+            "echo x >> calls.log"
+        }
+    }
+
+    fn slow_command() -> &'static str {
+        if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        }
+    }
+
+    fn edit_call() -> serde_json::Value {
+        json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"})
+    }
+
+    fn with_check(e: &Env, verify: Option<&str>, check: &str) -> TaskInput {
+        let mut inp = input(e, verify);
+        inp.check = Some(check.into());
+        inp
+    }
+
+    #[tokio::test]
+    async fn check_tool_is_offered_only_with_a_check_command() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        run(&e, &b, None, limits()).await;
+        assert!(
+            b.tool_names
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|names| !names.contains(&"run_check".to_string()))
+        );
+        assert!(!local_tool_defs().iter().any(|d| d.name == "run_check"));
+
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        run_input(&e, &b, with_check(&e, None, "exit 0"), limits()).await;
+        assert!(
+            b.tool_names
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|names| names.contains(&"run_check".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_mentions_run_check_only_when_available() {
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        run(&e, &b, None, limits()).await;
+        let plain = b.requests()[0][0].content.clone().unwrap();
+        assert!(!plain.contains("run_check"));
+
+        let e = env();
+        let b = ScriptedBackend::new(edit_then_finish());
+        run_input(&e, &b, with_check(&e, None, "exit 0"), limits()).await;
+        let with = b.requests()[0][0].content.clone().unwrap();
+        assert!(with.contains("run_check"));
+    }
+
+    #[tokio::test]
+    async fn run_check_failure_then_pass_then_finish_still_verifies() {
+        let e = env();
+        let check = if cfg!(windows) {
+            "if exist ok.marker (exit 0) else (echo compile error E0308& echo.> ok.marker& exit 1)"
+        } else {
+            "test -f ok.marker || { echo compile error E0308; touch ok.marker; exit 1; }"
+        };
+        let b = ScriptedBackend::new(vec![
+            tool_turn("edit_file", edit_call()),
+            tool_turn("run_check", json!({})),
+            tool_turn("run_check", json!({})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let (out, _) = run_input(&e, &b, with_check(&e, Some("exit 0"), check), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        // The checks did not use up a verify attempt; finish ran the real verify once.
+        assert!(out.report.contains("1/3 verify attempts"), "{}", out.report);
+        assert!(
+            out.report.contains("checks: 2 (last: passed)"),
+            "{}",
+            out.report
+        );
+        let reqs = b.requests();
+        let first = tool_results(&reqs[2]);
+        assert!(first.last().unwrap().contains("E0308"), "{first:?}");
+        assert!(first.last().unwrap().starts_with("check failed (exit 1)"));
+        let second = tool_results(&reqs[3]);
+        assert_eq!(second.last().unwrap(), "check passed");
+        assert_consistent(&saved(&e));
+    }
+
+    #[tokio::test]
+    async fn run_check_runs_after_edits_in_the_same_batch() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            // run_check is listed first on purpose.
+            crate::testing::multi_tool_turn(&[
+                ("run_check", json!({})),
+                ("edit_file", edit_call()),
+            ]),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let (out, _) = run_input(&e, &b, with_check(&e, None, check_wants_bye()), limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        let results = tool_results(&b.requests()[1]);
+        assert!(results[0].starts_with("edited src/a.txt"), "{results:?}");
+        assert_eq!(results[1], "check passed", "{results:?}");
+        assert_consistent(&saved(&e));
+    }
+
+    #[tokio::test]
+    async fn run_check_limit_blocks_the_command() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("run_check", json!({})),
+            tool_turn("run_check", json!({})),
+            tool_turn("run_check", json!({})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let mut l = limits();
+        l.max_check_calls = 2;
+        let (out, p) = run_input(&e, &b, with_check(&e, None, check_counts_calls()), l).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        let log = std::fs::read_to_string(e.proj.path().join("calls.log")).unwrap();
+        assert_eq!(log.lines().count(), 2, "{log:?}");
+        let third = tool_results(&b.requests()[3]);
+        assert!(third.last().unwrap().contains("check limit reached"));
+        // The refused call still counts as a tool call: 3 checks + finish.
+        assert_eq!(p.tool_calls, 4);
+        assert!(out.report.contains("checks: 3"), "{}", out.report);
+    }
+
+    #[tokio::test]
+    async fn run_check_timeout_is_reported() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("run_check", json!({})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let mut l = limits();
+        l.check_timeout_secs = 1;
+        let (out, _) = run_input(&e, &b, with_check(&e, None, slow_command()), l).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        let results = tool_results(&b.requests()[1]);
+        assert!(results[0].contains("timed out"), "{results:?}");
+        assert!(
+            out.report.contains("checks: 1 (last: failed)"),
+            "{}",
+            out.report
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_run_check() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("run_check", json!({})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let out = run_task(
+            &b,
+            with_check(&e, None, slow_command()),
+            &limits(),
+            None,
+            &e.store,
+            &e.log,
+            cancel,
+            ProgressSink::new(Progress::default()).0,
+        )
+        .await;
+        assert_eq!(out.status, TaskStatus::Cancelled, "{}", out.report);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_consistent(&saved(&e));
     }
 
     #[tokio::test]

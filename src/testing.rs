@@ -102,6 +102,8 @@ pub struct ScriptedBackend {
     pub efforts: Mutex<Vec<Option<String>>>,
     /// Cancelled right after a call has been answered (to cancel "mid-turn" in tests).
     pub cancel_after_call: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Every request's tool names, in call order.
+    pub tool_names: Mutex<Vec<Vec<String>>>,
     /// Every request's `thinking_budget`, in call order.
     pub budgets: Mutex<Vec<Option<u32>>>,
     /// Sleep before answering each call.
@@ -146,6 +148,10 @@ impl ChatBackend for ScriptedBackend {
                 .unwrap()
                 .push(req.reasoning_effort.map(String::from));
             self.budgets.lock().unwrap().push(req.thinking_budget);
+            self.tool_names
+                .lock()
+                .unwrap()
+                .push(req.tools.iter().map(|t| t.name.clone()).collect());
             progress(StreamPhase::Thinking);
             progress(StreamPhase::Writing);
             if !self.delay.is_zero() {

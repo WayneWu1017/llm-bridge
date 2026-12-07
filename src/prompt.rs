@@ -1,6 +1,6 @@
 //! System prompt for the local model.
 
-pub fn system_prompt(has_codegraph: bool) -> String {
+pub fn system_prompt(has_codegraph: bool, has_check: bool) -> String {
     let mut p = String::from(
         "You are a careful coding agent working inside one git repository. \
 You make the change described in the task by calling tools; you cannot run shell commands.
@@ -19,6 +19,15 @@ if it fails you will see the errors and should fix them, then call finish again.
 
 Paths are relative to the repository root and use forward slashes.",
     );
+    if has_check {
+        p = p
+            .replace("6. If a tool returns", "7. If a tool returns")
+            .replace(
+                "5. When the task is complete",
+                "5. After a batch of edits, call run_check to see build / type errors right away \
+and fix them. It does not replace finish, and you can call it only a few times.\n6. When the task is complete",
+            );
+    }
     if has_codegraph {
         p.push_str(
             "\n\nYou also have codegraph_* tools backed by a code index. They match real identifiers \
@@ -41,4 +50,26 @@ pub fn task_message(task: &str, files: &[String]) -> String {
         }
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_hint_only_with_check() {
+        assert!(system_prompt(false, true).contains("run_check"));
+        assert!(!system_prompt(false, false).contains("run_check"));
+    }
+
+    #[test]
+    fn no_check_prompt_keeps_its_numbering() {
+        let p = system_prompt(false, false);
+        assert!(p.contains("\n5. When the task is complete"));
+        assert!(p.contains("\n6. If a tool returns"));
+        let q = system_prompt(false, true);
+        assert!(q.contains("\n5. After a batch of edits"));
+        assert!(q.contains("\n6. When the task is complete"));
+        assert!(q.contains("\n7. If a tool returns"));
+    }
 }
