@@ -1,7 +1,7 @@
 # 支援 Basalt，並讓 delegate_task 能指定地端模型
 
 日期：2026-12-07
-狀態：已核准（2026-12-07）
+狀態：已實作（PR #29，2026-12-07）
 相關：`2026-12-03-other-servers-design.md`（能力表與 `server` 類型）、`2026-12-01-delegation-tuning-design.md`（報告格式）
 
 ## 1. 為什麼
