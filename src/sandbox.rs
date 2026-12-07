@@ -1,6 +1,9 @@
 //! Keeps every file operation inside one project root.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use crate::deps::{DepLookupError, DepRoots};
 
 /// llm-bridge's own folder in the project (task state, snapshots); off limits to the model.
 pub const BRIDGE_DIR: &str = ".llm-bridge";
@@ -17,13 +20,29 @@ pub enum SandboxError {
     BridgeDir,
     #[error("file or directory '{0}' does not exist")]
     NotFound(String),
+    #[error("dependency sources are read-only")]
+    DepReadOnly,
+    #[error("{0}")]
+    Dep(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
 
+/// What a read-only tool may open.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Readable {
+    /// A real path; `dep` is true inside a dependency's source directory.
+    Path { abs: PathBuf, dep: bool },
+    /// The bare `dep:` path: the dependency listing.
+    DepList,
+}
+
+const DEP_PREFIX: &str = "dep:";
+
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf,
+    deps: Arc<DepRoots>,
 }
 
 impl Sandbox {
@@ -32,7 +51,42 @@ impl Sandbox {
         if !root.join(".git").exists() {
             return Err(SandboxError::NotGitRepo);
         }
-        Ok(Sandbox { root })
+        Ok(Sandbox {
+            root,
+            deps: Arc::default(),
+        })
+    }
+
+    pub fn with_deps(mut self, deps: Arc<DepRoots>) -> Sandbox {
+        self.deps = deps;
+        self
+    }
+
+    pub fn deps(&self) -> &DepRoots {
+        &self.deps
+    }
+
+    /// `dep:` paths go through the dependency table; everything else through `resolve`.
+    pub fn resolve_readable(&self, rel: &str) -> Result<Readable, SandboxError> {
+        let Some(spec) = rel.strip_prefix(DEP_PREFIX) else {
+            return Ok(Readable::Path {
+                abs: self.resolve(rel)?,
+                dep: false,
+            });
+        };
+        if spec.trim_matches(['/', '\\']).is_empty() {
+            return Ok(Readable::DepList);
+        }
+        match self.deps.resolve(spec) {
+            Ok(abs) => Ok(Readable::Path { abs, dep: true }),
+            Err(DepLookupError::Invalid(m)) => Err(SandboxError::Dep(m)),
+            Err(DepLookupError::NotFound(_)) => Err(SandboxError::NotFound(rel.to_string())),
+        }
+    }
+
+    /// Path as shown to the model: `dep:name@ver/...` inside a dependency, else `relative`.
+    pub fn display_path(&self, abs: &Path) -> String {
+        self.deps.display(abs).unwrap_or_else(|| self.relative(abs))
     }
 
     pub fn root(&self) -> &Path {
@@ -108,6 +162,9 @@ impl Sandbox {
 
     /// Join onto the root and resolve `.`/`..` without touching the filesystem.
     fn lexical(&self, rel: &str) -> Result<PathBuf, SandboxError> {
+        if rel.starts_with(DEP_PREFIX) {
+            return Err(SandboxError::DepReadOnly);
+        }
         let p = Path::new(rel);
         let joined = if p.is_absolute() {
             p.to_path_buf()
@@ -152,12 +209,17 @@ impl Sandbox {
     }
 
     fn contains(&self, p: &Path) -> bool {
-        if cfg!(windows) {
-            let norm = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-            norm(p).starts_with(norm(&self.root))
-        } else {
-            p.starts_with(&self.root)
-        }
+        starts_with_root(p, &self.root)
+    }
+}
+
+/// `p` is `base` or inside it (Windows ignores case).
+pub(crate) fn starts_with_root(p: &Path, base: &Path) -> bool {
+    if cfg!(windows) {
+        let norm = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        norm(p).starts_with(norm(base))
+    } else {
+        p.starts_with(base)
     }
 }
 
@@ -205,6 +267,89 @@ mod tests {
             let p = sb.lexical_path("src/l.rs").unwrap();
             assert!(p.symlink_metadata().unwrap().file_type().is_symlink());
         }
+    }
+
+    fn project_with_dep() -> (tempfile::TempDir, Sandbox, std::path::PathBuf) {
+        use crate::deps::test_support::{fake_home, lock_for};
+        let (d, sb) = project();
+        let home = fake_home(d.path(), &[("foo", "1.0.0")]);
+        std::fs::write(d.path().join("Cargo.lock"), lock_for(&[("foo", "1.0.0")])).unwrap();
+        let roots = DepRoots::discover_in(d.path(), Some(&home));
+        let dir = home.join("registry/src/index.crates.io-abc/foo-1.0.0");
+        (
+            d,
+            sb.with_deps(Arc::new(roots)),
+            dunce::canonicalize(dir).unwrap(),
+        )
+    }
+
+    #[test]
+    fn dep_paths_are_read_only_for_every_resolver() {
+        let (_d, sb, _dir) = project_with_dep();
+        for f in [
+            Sandbox::resolve,
+            Sandbox::resolve_new,
+            Sandbox::lexical_path,
+        ] {
+            let err = f(&sb, "dep:foo/src/lib.rs").unwrap_err();
+            assert!(matches!(err, SandboxError::DepReadOnly), "{err}");
+            assert_eq!(err.to_string(), "dependency sources are read-only");
+        }
+    }
+
+    #[test]
+    fn resolve_readable_sends_dep_paths_to_the_table() {
+        let (_d, sb, dir) = project_with_dep();
+        match sb.resolve_readable("dep:foo/src/lib.rs").unwrap() {
+            Readable::Path { abs, dep } => {
+                assert!(dep);
+                assert!(abs.starts_with(&dir), "{abs:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sb.resolve_readable("dep:").unwrap(), Readable::DepList);
+        assert_eq!(sb.resolve_readable("dep:/").unwrap(), Readable::DepList);
+        assert!(matches!(
+            sb.resolve_readable("dep:foo/nothing.rs"),
+            Err(SandboxError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_readable_leaves_project_paths_alone() {
+        let (_d, sb) = project();
+        assert!(matches!(
+            sb.resolve_readable("src/a.rs").unwrap(),
+            Readable::Path { dep: false, .. }
+        ));
+        assert!(matches!(
+            sb.resolve_readable("../x"),
+            Err(SandboxError::Escape(_))
+        ));
+        assert!(matches!(
+            sb.resolve_readable(".git/config"),
+            Err(SandboxError::GitDir)
+        ));
+    }
+
+    #[test]
+    fn resolve_readable_with_no_deps_explains() {
+        let (_d, sb) = project();
+        let err = sb.resolve_readable("dep:foo").unwrap_err();
+        assert!(matches!(err, SandboxError::Dep(_)));
+        assert!(err.to_string().contains("list_dir"), "{err}");
+    }
+
+    #[test]
+    fn display_path_uses_dep_prefix_only_inside_packages() {
+        let (d, sb, dir) = project_with_dep();
+        assert_eq!(
+            sb.display_path(&dir.join("src/lib.rs")),
+            "dep:foo@1.0.0/src/lib.rs"
+        );
+        let a = sb.resolve("src/a.rs").unwrap();
+        assert_eq!(sb.display_path(&a), "src/a.rs");
+        let _ = d;
     }
 
     #[test]

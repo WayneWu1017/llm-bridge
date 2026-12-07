@@ -1,7 +1,9 @@
 //! One task's tool-calling loop: model ⇄ sandboxed tools, then verify, then a report.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::deps::DepRoots;
 use crate::llm::ChatMessage;
 use crate::store::{TaskId, TaskStatus};
 
@@ -18,6 +20,8 @@ pub struct TaskInput {
     pub verify_env: Vec<(String, String)>,
     /// Command behind the `run_check` tool; None = the tool is not offered.
     pub check: Option<String>,
+    /// Dependency sources the model may read through `dep:` paths; empty = none.
+    pub deps: Arc<DepRoots>,
     /// Sent as `reasoning_effort` with every model request.
     pub reasoning_effort: Option<String>,
     /// Sent as `thinking_budget` with every model request (only with low/medium effort).

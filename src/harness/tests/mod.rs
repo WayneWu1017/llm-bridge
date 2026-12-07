@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 mod basics;
+mod deps;
 mod files;
 mod history;
 mod limits;
@@ -44,6 +45,7 @@ fn input(e: &Env, verify: Option<&str>) -> TaskInput {
         verify: verify.map(String::from),
         verify_env: Vec::new(),
         check: None,
+        deps: Default::default(),
         reasoning_effort: None,
         thinking_budget: None,
         max_tool_calls: 40,

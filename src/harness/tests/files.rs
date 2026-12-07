@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn local_tools_are_defined() {
-    let names: Vec<String> = local_tool_defs().into_iter().map(|d| d.name).collect();
+    let names: Vec<String> = local_tool_defs(false).into_iter().map(|d| d.name).collect();
     assert_eq!(
         names,
         [

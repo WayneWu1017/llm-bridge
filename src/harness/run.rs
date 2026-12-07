@@ -42,7 +42,7 @@ pub async fn run_task(
         }
     });
     let sb = match Sandbox::new(&input.project_root) {
-        Ok(sb) => sb,
+        Ok(sb) => sb.with_deps(input.deps.clone()),
         Err(e) => {
             return HarnessOutcome {
                 status: TaskStatus::Error,
@@ -183,7 +183,7 @@ impl Run {
         cancel: &CancellationToken,
         started: Instant,
     ) -> TaskStatus {
-        let mut tools = local_tool_defs();
+        let mut tools = local_tool_defs(!input.deps.is_empty());
         if input.check.is_some() {
             tools.push(check_tool_def());
         }
@@ -200,6 +200,7 @@ impl Run {
                 ChatMessage::system(system_prompt(
                     self.codegraph.is_some(),
                     input.check.is_some(),
+                    !input.deps.is_empty(),
                 )),
                 ChatMessage::user(task_message(&input.task, &input.files)),
             ],

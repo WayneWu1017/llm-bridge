@@ -164,6 +164,43 @@ mod tests {
         (data, store, rec)
     }
 
+    #[test]
+    fn writers_refuse_dependency_paths() {
+        use crate::deps::test_support::{fake_home, lock_for};
+        use crate::sandbox::SandboxError;
+        use std::sync::Arc;
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.rs"), "x").unwrap();
+        let home = fake_home(d.path(), &[("foo", "1.0.0")]);
+        std::fs::write(d.path().join("Cargo.lock"), lock_for(&[("foo", "1.0.0")])).unwrap();
+        let sb = sb.with_deps(Arc::new(crate::deps::DepRoots::discover_in(
+            d.path(),
+            Some(&home),
+        )));
+        let lib = home.join("registry/src/index.crates.io-abc/foo-1.0.0/src/lib.rs");
+        let (_x, _s, rec) = recorder(&sb);
+        let p = "dep:foo/src/lib.rs";
+        let errs = [
+            edit_file(&sb, &rec, p, "marker", "x").unwrap_err(),
+            create_file(&sb, &rec, "dep:foo/new.rs", "x").unwrap_err(),
+            delete_file(&sb, &rec, p).unwrap_err(),
+            move_file(&sb, &rec, p, "src/x.rs").unwrap_err(),
+            move_file(&sb, &rec, "src/a.rs", "dep:foo/src/x.rs").unwrap_err(),
+        ];
+        for e in errs {
+            assert!(
+                matches!(e, ToolError::Sandbox(SandboxError::DepReadOnly)),
+                "{e}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(lib).unwrap(),
+            "pub fn marker() {}
+"
+        );
+        assert!(rec.touched().is_empty());
+    }
+
     fn revert(store: &TaskStore, rec: &TaskRecorder) -> crate::store::RevertReport {
         rec.finalize().unwrap();
         store.revert("t1", false).unwrap()

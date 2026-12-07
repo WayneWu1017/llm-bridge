@@ -12,6 +12,8 @@ pub const MAX_READ_LINES: usize = 400;
 pub const MAX_WHOLE_READ_BYTES: usize = 256 * 1024;
 /// `delete_file` and `move_file` refuse a larger file (the snapshot copies it to disk).
 pub const MAX_MOVE_BYTES: usize = 8 * 1024 * 1024;
+/// `grep` inside a dependency stops after this many seconds.
+pub const MAX_DEP_GREP_SECS: u64 = 10;
 /// `grep` cuts a matching line longer than this (minified bundles, lockfiles).
 pub const MAX_GREP_LINE_CHARS: usize = 300;
 

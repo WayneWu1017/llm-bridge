@@ -1,6 +1,6 @@
 //! System prompt for the local model.
 
-pub fn system_prompt(has_codegraph: bool, has_check: bool) -> String {
+pub fn system_prompt(has_codegraph: bool, has_check: bool, has_deps: bool) -> String {
     let mut p = String::from(
         "You are a careful coding agent working inside one git repository. \
 You make the change described in the task by calling tools; you cannot run shell commands.
@@ -27,6 +27,13 @@ Paths are relative to the repository root and use forward slashes.",
                 "5. After a batch of edits, call run_check to see build / type errors right away \
 and fix them. It does not replace finish, and you can call it only a few times.\n6. When the task is complete",
             );
+    }
+    if has_deps {
+        p.push_str(
+            "\n\nTo check how a dependency's API really looks, read its source with read_file / list_dir / grep \
+using dep:<package>/... paths (list the choices with list_dir {\"path\": \"dep:\"}). Do not guess module paths. \
+Items may sit behind #[cfg(feature = \"...\")]: compare with the features in the project's Cargo.toml.",
+        );
     }
     if has_codegraph {
         p.push_str(
@@ -59,24 +66,37 @@ mod tests {
     #[test]
     fn prompt_mentions_delete_and_move() {
         for has_check in [false, true] {
-            let p = system_prompt(false, has_check);
+            let p = system_prompt(false, has_check, false);
             assert!(p.contains("delete_file"), "{p}");
             assert!(p.contains("move_file"), "{p}");
         }
     }
 
     #[test]
+    fn deps_hint_only_with_deps() {
+        let with = system_prompt(false, false, true);
+        assert!(
+            with.contains("dep:<package>") && with.contains("Do not guess"),
+            "{with}"
+        );
+        assert!(!system_prompt(false, false, false).contains("dep:"));
+        assert!(!system_prompt(true, true, false).contains("dep:"));
+        // The numbered steps are the same with or without the hint.
+        assert!(with.contains("\n5. When the task is complete"));
+    }
+
+    #[test]
     fn check_hint_only_with_check() {
-        assert!(system_prompt(false, true).contains("run_check"));
-        assert!(!system_prompt(false, false).contains("run_check"));
+        assert!(system_prompt(false, true, false).contains("run_check"));
+        assert!(!system_prompt(false, false, false).contains("run_check"));
     }
 
     #[test]
     fn no_check_prompt_keeps_its_numbering() {
-        let p = system_prompt(false, false);
+        let p = system_prompt(false, false, false);
         assert!(p.contains("\n5. When the task is complete"));
         assert!(p.contains("\n6. If a tool returns"));
-        let q = system_prompt(false, true);
+        let q = system_prompt(false, true, false);
         assert!(q.contains("\n5. After a batch of edits"));
         assert!(q.contains("\n6. When the task is complete"));
         assert!(q.contains("\n7. If a tool returns"));

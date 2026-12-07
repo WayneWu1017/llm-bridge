@@ -207,3 +207,14 @@ async fn cancel_unknown_is_error() {
     let e = env(Arc::new(ScriptedBackend::new(vec![])));
     assert!(e.mgr.cancel("nope").await.is_err());
 }
+
+#[tokio::test]
+async fn delegate_without_cargo_lock_has_no_dep_hints() {
+    let b = Arc::new(ScriptedBackend::new(edit_and_finish()));
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    e.mgr.wait(&id, 5).await.unwrap();
+    let system = b.requests()[0][0].content.clone().unwrap();
+    assert!(!system.contains("dep:"), "{system}");
+}

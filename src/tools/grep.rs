@@ -3,8 +3,10 @@
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks};
 
-use super::{MAX_GREP_LINE_CHARS, ToolError, looks_binary, truncate_output};
-use crate::sandbox::Sandbox;
+use std::time::{Duration, Instant};
+
+use super::{MAX_DEP_GREP_SECS, MAX_GREP_LINE_CHARS, ToolError, looks_binary, truncate_output};
+use crate::sandbox::{Readable, Sandbox};
 
 pub const MAX_GREP_MATCHES: usize = 100;
 
@@ -15,13 +17,43 @@ pub fn grep(
     path: Option<&str>,
     glob: Option<&str>,
 ) -> Result<String, ToolError> {
+    grep_with_limit(
+        sb,
+        pattern,
+        path,
+        glob,
+        Duration::from_secs(MAX_DEP_GREP_SECS),
+    )
+}
+
+/// [`grep`] with an explicit wall-clock limit, which only applies inside a dependency.
+pub fn grep_with_limit(
+    sb: &Sandbox,
+    pattern: &str,
+    path: Option<&str>,
+    glob: Option<&str>,
+    dep_limit: Duration,
+) -> Result<String, ToolError> {
     let matcher = RegexMatcher::new_line_matcher(pattern)
         .map_err(|e| ToolError::Invalid(format!("invalid regex: {e}")))?;
-    let start = sb.resolve(path.unwrap_or("."))?;
+    let (start, dep) = match sb.resolve_readable(path.unwrap_or("."))? {
+        Readable::Path { abs, dep } => (abs, dep),
+        Readable::DepList => {
+            return Err(ToolError::Invalid(
+                "search inside one package, e.g. path \"dep:<package>\"; list_dir {\"path\": \"dep:\"} shows them"
+                    .into(),
+            ));
+        }
+    };
     let mut walk = ignore::WalkBuilder::new(&start);
     let sb_filter = sb.clone();
     walk.hidden(false)
         .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()));
+    if dep {
+        walk.standard_filters(false);
+    }
+    let began = Instant::now();
+    let mut timed_out = false;
     if let Some(g) = glob {
         let mut ob = ignore::overrides::OverrideBuilder::new(&start);
         ob.add(g)
@@ -39,11 +71,15 @@ pub fn grep(
     let mut hits: Vec<String> = Vec::new();
     let mut more = false;
     for entry in walk.build() {
+        if dep && began.elapsed() >= dep_limit {
+            timed_out = true;
+            break;
+        }
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let rel = sb.relative(entry.path());
+        let rel = sb.display_path(entry.path());
         let mut file_hits = Vec::new();
         let _ = searcher.search_path(
             &matcher,
@@ -69,12 +105,23 @@ pub fn grep(
         }
     }
     if hits.is_empty() {
-        return Ok(format!("no matches for /{pattern}/"));
+        return Ok(if timed_out {
+            "no matches found before the search timed out; narrow with path or glob".to_string()
+        } else {
+            format!("no matches for /{pattern}/")
+        });
     }
     let mut out = hits.join("\n");
     if more {
         out.push_str(&format!(
             "\n[showing first {MAX_GREP_MATCHES}; more matches exist, narrow with path or glob]"
+        ));
+    }
+    if timed_out {
+        out.push_str(&format!(
+            "
+[search timed out after {}s; narrow with path or glob]",
+            dep_limit.as_secs()
         ));
     }
     Ok(truncate_output(out))
@@ -101,6 +148,68 @@ fn is_binary_file(path: &std::path::Path) -> bool {
 mod tests {
     use super::*;
     use crate::tools::read::tests::project;
+
+    use crate::tools::read::tests::project_with_deps;
+
+    #[test]
+    fn grep_searches_a_dependency_and_prefixes_paths() {
+        let (_d, sb, _dir) = project_with_deps();
+        let out = grep(&sb, "marker", Some("dep:foo"), None).unwrap();
+        assert!(
+            out.contains("dep:foo@1.0.0/src/lib.rs:1: pub fn marker() {}"),
+            "{out}"
+        );
+        assert!(!out.contains("bar"), "{out}");
+    }
+
+    #[test]
+    fn grep_in_a_dependency_ignores_gitignore() {
+        let (_d, sb, dir) = project_with_deps();
+        std::fs::write(
+            dir.join(".gitignore"),
+            "src/hidden.rs
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/hidden.rs"),
+            "needle
+",
+        )
+        .unwrap();
+        let out = grep(&sb, "needle", Some("dep:foo"), None).unwrap();
+        assert!(
+            out.contains("dep:foo@1.0.0/src/hidden.rs:1: needle"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn grep_dep_list_path_is_an_error() {
+        let (_d, sb, _dir) = project_with_deps();
+        let err = grep(&sb, "x", Some("dep:"), None).unwrap_err();
+        assert!(err.to_string().contains("dep:<package>"), "{err}");
+    }
+
+    #[test]
+    fn grep_dependency_time_limit_returns_a_hint() {
+        let (_d, sb, _dir) = project_with_deps();
+        let out = grep_with_limit(&sb, "marker", Some("dep:foo"), None, Duration::ZERO).unwrap();
+        assert!(out.contains("timed out"), "{out}");
+    }
+
+    #[test]
+    fn grep_project_paths_do_not_time_out() {
+        let (d, sb, _dir) = project_with_deps();
+        std::fs::write(
+            d.path().join("src/a.rs"),
+            "marker
+",
+        )
+        .unwrap();
+        let out = grep_with_limit(&sb, "marker", Some("src"), None, Duration::ZERO).unwrap();
+        assert!(out.contains("src/a.rs:1: marker"), "{out}");
+    }
 
     #[test]
     fn grep_finds_matches_and_skips_ignored() {
