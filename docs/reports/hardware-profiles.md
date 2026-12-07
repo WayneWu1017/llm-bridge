@@ -27,6 +27,7 @@
 | `qwen4-q4kxl` | `strata` | `Qwen4-35B-A3B UD-Q4_K_XL` | `qwen4-35b-a3b-ud-q4_k_xl` | `n_ctx: 262144` | 35B（A3B，每個 token 啟用約 3B） |
 | `qwen4-nvfp4` | `basalt-0.7.1` | `Qwen4-35B-A3B NVFP4`（`Qwen4-35B-A3B-NVFP4.basalt`） | `qwen4` | KV `int8`，`max-context: 262144` | 35B（A3B） |
 | `flash-next-iq2xs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next IQ2_XS`（`Qwen3.8-FN-UD-IQ2_XS.basalt`，79.9 GB） | `flash-next` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
+| `flash-next-iq3xxs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next UD-IQ3_XXS`（`Qwen3.8-FN-UD-IQ3_XXS.basalt`，87.6 GB） | `flash-next-xxs` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
 
 ## 舊報告怎麼讀
 
