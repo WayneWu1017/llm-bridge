@@ -1,7 +1,7 @@
 # run_check：任務中途跑快速檢查
 
 日期：2026-12-07
-狀態：已核准（2026-12-07）
+狀態：已實作（PR #19，2026-12-07）
 相關：`2026-11-30-local-llm-mcp-design.md`（本體：verify 迴圈）、`2026-12-07-file-delete-move-design.md`、`2026-12-07-dependency-source-design.md`、`2026-12-07-show-changes-design.md`（同一批新工具，建議照這個順序實作：本文件 → 刪檔/搬檔 → 相依套件原始碼 → show_changes）
 
 ## 1. 目的
