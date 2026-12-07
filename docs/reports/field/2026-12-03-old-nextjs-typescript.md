@@ -9,7 +9,8 @@
 - **技能樹／技術棧**：Next.js / TypeScript 全端網頁
 - **雲端環境**：Antigravity / Gemini 4 Hydrogen (High)
 - **推論機**：`win-5060ti`
-- **模型設定**：Strata `Qwen3.8-Flash-Next IQ3_S`（`iq3_s`，`reasoning: low`）
+- **引擎**：`strata`
+- **模型**：`flash-next-iq3s`（`reasoning: low`）
 
 ## 1. 任務執行與地端數據
 
