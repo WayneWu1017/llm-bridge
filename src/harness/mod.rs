@@ -1,0 +1,58 @@
+//! One task's tool-calling loop: model ⇄ sandboxed tools, then verify, then a report.
+
+use std::path::PathBuf;
+
+use crate::llm::ChatMessage;
+use crate::store::{TaskId, TaskStatus};
+
+pub const NUDGE: &str = "Use tools to continue, or call finish when done.";
+
+#[derive(Debug, Clone)]
+pub struct TaskInput {
+    pub id: TaskId,
+    pub project_root: PathBuf,
+    pub task: String,
+    pub files: Vec<String>,
+    pub verify: Option<String>,
+    /// Extra environment for the verify command (the project's `[env]`, expanded).
+    pub verify_env: Vec<(String, String)>,
+    /// Command behind the `run_check` tool; None = the tool is not offered.
+    pub check: Option<String>,
+    /// Sent as `reasoning_effort` with every model request.
+    pub reasoning_effort: Option<String>,
+    /// Sent as `thinking_budget` with every model request (only with low/medium effort).
+    pub thinking_budget: Option<u32>,
+    /// This task's limits (already clamped to the global ones).
+    pub max_tool_calls: u32,
+    pub timeout_secs: u64,
+    /// Set when this run continues an earlier one (`continue_task`).
+    pub resume: Option<Resume>,
+}
+
+/// An earlier run's conversation, to be continued with a new instruction.
+#[derive(Debug, Clone)]
+pub struct Resume {
+    /// Everything saved so far, system message included; sent unchanged.
+    pub history: Vec<ChatMessage>,
+    /// Appended to the history as a user message.
+    pub instruction: String,
+    /// 2 for the first continuation, 3 for the next, ...
+    pub run: u32,
+    /// How the run before this one ended.
+    pub previous_status: TaskStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessOutcome {
+    pub status: TaskStatus,
+    pub report: String,
+}
+
+mod run;
+mod tools;
+
+pub use run::{limit_reminder, run_task};
+pub use tools::{check_tool_def, local_tool_defs};
+
+#[cfg(test)]
+mod tests;

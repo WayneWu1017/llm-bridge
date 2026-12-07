@@ -1,0 +1,190 @@
+//! The tools the local model can call: their definitions and their dispatch.
+
+use serde_json::json;
+
+use crate::codegraph::{self};
+use crate::llm::ToolDef;
+use crate::tools::grep::grep;
+use crate::tools::read::{list_dir, read_file};
+use crate::tools::truncate_output;
+use crate::tools::write::{create_file, delete_file, edit_file, move_file};
+
+use super::run::Run;
+
+/// Definitions of the built-in file tools plus `finish`.
+pub fn local_tool_defs() -> Vec<ToolDef> {
+    let def = |name: &str, description: &str, parameters: serde_json::Value| ToolDef {
+        name: name.into(),
+        description: description.into(),
+        parameters,
+    };
+    vec![
+        def(
+            "read_file",
+            "Read a text file with line numbers (max 400 lines per call). Files over 256 KiB need start_line/end_line; find the part with grep first.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Path relative to the repository root"},
+                "start_line": {"type": "integer", "description": "First line to show (1-based)"},
+                "end_line": {"type": "integer", "description": "Last line to show (inclusive)"}
+            }, "required": ["path"]}),
+        ),
+        def(
+            "list_dir",
+            "List one directory level (respects .gitignore). Directories end with /.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Directory relative to the root; default ."}
+            }}),
+        ),
+        def(
+            "grep",
+            "Search file contents with a regex (respects .gitignore). Returns path:line: text.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Regular expression"},
+                "path": {"type": "string", "description": "Limit to this file or directory"},
+                "glob": {"type": "string", "description": "Only files matching this glob, e.g. *.rs"}
+            }, "required": ["pattern"]}),
+        ),
+        def(
+            "edit_file",
+            "Replace old_text with new_text in a file. old_text must match exactly one place.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string", "description": "Exact current text, copied without line numbers"},
+                "new_text": {"type": "string", "description": "Replacement text"}
+            }, "required": ["path", "old_text", "new_text"]}),
+        ),
+        def(
+            "create_file",
+            "Create a new file (fails if it already exists).",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            }, "required": ["path", "content"]}),
+        ),
+        def(
+            "delete_file",
+            "Delete one file. It can be restored by revert_task. Directories are not supported.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"}
+            }, "required": ["path"]}),
+        ),
+        def(
+            "move_file",
+            "Move or rename one file. 'to' must not exist. Imports and references are not updated: grep for the old path afterwards.",
+            json!({"type": "object", "properties": {
+                "from": {"type": "string"},
+                "to": {"type": "string"}
+            }, "required": ["from", "to"]}),
+        ),
+        def(
+            "finish",
+            "Call when the task is complete. The project's verify command may run afterwards.",
+            json!({"type": "object", "properties": {
+                "summary": {"type": "string", "description": "2-4 sentences: what changed and what to double-check"}
+            }, "required": ["summary"]}),
+        ),
+    ]
+}
+
+/// Definition of the `run_check` tool: no parameters, the command comes from the project.
+pub fn check_tool_def() -> ToolDef {
+    ToolDef {
+        name: "run_check".into(),
+        description: "Run the project's quick check (build / type-check) and show the errors. \
+Use it after a batch of edits, before finish. It does not replace finish."
+            .into(),
+        parameters: json!({"type": "object", "properties": {}}),
+    }
+}
+
+impl Run {
+    /// Run one non-finish tool; every failure becomes an `Error: …` string for the model.
+    pub(super) async fn dispatch(&mut self, name: &str, raw_args: &str) -> String {
+        let args: serde_json::Value = match serde_json::from_str(raw_args) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(_) => return "Error: arguments must be a JSON object".into(),
+            Err(e) => return format!("Error: arguments are not valid JSON ({e})"),
+        };
+        let result = match name {
+            "read_file" => arg(&args, "path").and_then(|p| {
+                read_file(
+                    &self.sb,
+                    p,
+                    opt_usize(&args, "start_line"),
+                    opt_usize(&args, "end_line"),
+                )
+                .map_err(|e| e.to_string())
+            }),
+            "list_dir" => {
+                list_dir(&self.sb, opt_str(&args, "path").unwrap_or(".")).map_err(|e| e.to_string())
+            }
+            "grep" => arg(&args, "pattern").and_then(|pat| {
+                grep(
+                    &self.sb,
+                    pat,
+                    opt_str(&args, "path"),
+                    opt_str(&args, "glob"),
+                )
+                .map_err(|e| e.to_string())
+            }),
+            "edit_file" => (|| {
+                let (p, old, new) = (
+                    arg(&args, "path")?,
+                    arg(&args, "old_text")?,
+                    arg(&args, "new_text")?,
+                );
+                edit_file(&self.sb, &self.rec, p, old, new).map_err(|e| e.to_string())
+            })(),
+            "create_file" => (|| {
+                let (p, content) = (arg(&args, "path")?, arg(&args, "content")?);
+                create_file(&self.sb, &self.rec, p, content).map_err(|e| e.to_string())
+            })(),
+            "delete_file" => arg(&args, "path")
+                .and_then(|p| delete_file(&self.sb, &self.rec, p).map_err(|e| e.to_string())),
+            "move_file" => (|| {
+                let (from, to) = (arg(&args, "from")?, arg(&args, "to")?);
+                move_file(&self.sb, &self.rec, from, to).map_err(|e| e.to_string())
+            })(),
+            other if codegraph::is_codegraph_tool(other) => match &self.codegraph {
+                Some(cg) => cg.call(other, args.clone()).await,
+                None => Err(format!("unknown tool '{other}'")),
+            },
+            other => Err(format!(
+                "unknown tool '{other}'; available: read_file, list_dir, grep, edit_file, create_file, delete_file, move_file, finish"
+            )),
+        };
+        match result {
+            Ok(text) => truncate_output(text),
+            Err(e) => truncate_output(format!("Error: {e}")),
+        }
+    }
+}
+
+/// `name path` when the call has a string `path` argument, else just `name`.
+pub(super) fn tool_label(name: &str, raw_args: &str) -> String {
+    let path = serde_json::from_str::<serde_json::Value>(raw_args)
+        .ok()
+        .and_then(|v| {
+            ["path", "from"]
+                .iter()
+                .find_map(|k| v.get(*k).and_then(|p| p.as_str()).map(String::from))
+        });
+    match path {
+        Some(p) => format!("{name} {p}"),
+        None => name.to_string(),
+    }
+}
+
+fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing required string argument '{key}'"))
+}
+
+fn opt_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn opt_usize(args: &serde_json::Value, key: &str) -> Option<usize> {
+    args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
+}
