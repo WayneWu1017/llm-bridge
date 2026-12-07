@@ -1,7 +1,7 @@
 //! read_file and list_dir.
 
 use super::{MAX_READ_LINES, MAX_WHOLE_READ_BYTES, ToolError, looks_binary, truncate_output};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Readable, Sandbox};
 
 /// File contents with 1-based line numbers, at most [`MAX_READ_LINES`] lines per call.
 pub fn read_file(
@@ -10,7 +10,14 @@ pub fn read_file(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Result<String, ToolError> {
-    let abs = sb.resolve(path)?;
+    let abs = match sb.resolve_readable(path)? {
+        Readable::Path { abs, .. } => abs,
+        Readable::DepList => {
+            return Err(ToolError::Invalid(
+                "'dep:' is the dependency list; use list_dir".into(),
+            ));
+        }
+    };
     if abs.is_dir() {
         return Err(ToolError::Invalid(format!(
             "'{path}' is a directory; use list_dir"
@@ -60,17 +67,24 @@ pub(crate) fn human_size(bytes: u64) -> String {
 
 /// One level of a directory, honoring .gitignore. Directories end with `/`.
 pub fn list_dir(sb: &Sandbox, path: &str) -> Result<String, ToolError> {
-    let abs = sb.resolve(path)?;
+    let (abs, dep) = match sb.resolve_readable(path)? {
+        Readable::DepList => return Ok(sb.deps().list()),
+        Readable::Path { abs, dep } => (abs, dep),
+    };
     if !abs.is_dir() {
         return Err(ToolError::Invalid(format!("'{path}' is not a directory")));
     }
     let mut names = Vec::new();
     let sb_filter = sb.clone();
-    let walker = ignore::WalkBuilder::new(&abs)
-        .max_depth(Some(1))
+    let mut walk = ignore::WalkBuilder::new(&abs);
+    walk.max_depth(Some(1))
         .hidden(false)
-        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()))
-        .build();
+        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()));
+    if dep {
+        // A dependency's own .gitignore says nothing about what the model should see.
+        walk.standard_filters(false);
+    }
+    let walker = walk.build();
     for entry in walker {
         let entry = entry.map_err(|e| ToolError::Invalid(e.to_string()))?;
         if entry.depth() == 0 {
@@ -102,6 +116,70 @@ pub(crate) mod tests {
         std::fs::create_dir_all(d.path().join("target")).unwrap();
         let sb = Sandbox::new(d.path()).unwrap();
         (d, sb)
+    }
+
+    /// A project plus a fake `CARGO_HOME` holding `foo 1.0.0` (and `bar 1.0.0`);
+    /// returns the canonical source directory of `foo`.
+    pub(crate) fn project_with_deps() -> (tempfile::TempDir, Sandbox, std::path::PathBuf) {
+        use crate::deps::DepRoots;
+        use crate::deps::test_support::{fake_home, lock_for};
+        let (d, sb) = project();
+        let pkgs = [("foo", "1.0.0"), ("bar", "1.0.0")];
+        let home = fake_home(d.path(), &pkgs);
+        std::fs::write(d.path().join("Cargo.lock"), lock_for(&pkgs)).unwrap();
+        let roots = DepRoots::discover_in(d.path(), Some(&home));
+        let dir =
+            dunce::canonicalize(home.join("registry/src/index.crates.io-abc/foo-1.0.0")).unwrap();
+        (d, sb.with_deps(std::sync::Arc::new(roots)), dir)
+    }
+
+    #[test]
+    fn read_file_reads_dependency_source() {
+        let (_d, sb, _dir) = project_with_deps();
+        let out = read_file(&sb, "dep:foo/src/lib.rs", None, None).unwrap();
+        assert!(out.contains("    1│pub fn marker() {}"), "{out}");
+    }
+
+    #[test]
+    fn read_file_dep_list_is_a_directory_error() {
+        let (_d, sb, _dir) = project_with_deps();
+        let err = read_file(&sb, "dep:", None, None).unwrap_err();
+        assert!(err.to_string().contains("list_dir"), "{err}");
+    }
+
+    #[test]
+    fn read_file_dep_escape_is_refused() {
+        let (_d, sb, _dir) = project_with_deps();
+        let err = read_file(&sb, "dep:foo/../bar-1.0.0/src/lib.rs", None, None).unwrap_err();
+        assert!(err.to_string().contains("escapes"), "{err}");
+    }
+
+    #[test]
+    fn list_dir_lists_dependencies() {
+        let (_d, sb, _dir) = project_with_deps();
+        let out = list_dir(&sb, "dep:").unwrap();
+        assert_eq!(
+            out,
+            "bar@1.0.0
+foo@1.0.0"
+        );
+    }
+
+    #[test]
+    fn list_dir_in_a_package_ignores_gitignore() {
+        let (_d, sb, dir) = project_with_deps();
+        std::fs::write(
+            dir.join(".gitignore"),
+            "target/
+src/hidden.rs
+",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/hidden.rs"), "x").unwrap();
+        let top = list_dir(&sb, "dep:foo").unwrap();
+        assert!(top.contains("target/"), "{top}");
+        assert!(list_dir(&sb, "dep:foo/src").unwrap().contains("hidden.rs"));
     }
 
     #[test]
