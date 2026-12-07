@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ProjectConfig;
+use crate::deps::DepRoots;
 use crate::harness::{Resume, TaskInput, run_task};
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::sandbox::Sandbox;
@@ -90,6 +91,7 @@ impl TaskManager {
             task: req.task,
             files: req.files,
             check: resolve_check(&project, verify.as_deref()),
+            deps: Arc::new(DepRoots::discover(&root)),
             verify,
             verify_env: resolve_env(&project),
             thinking_budget: send_budget,
@@ -182,10 +184,11 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             request_fields(&self.inner.config.llm, saved.reasoning_effort.as_deref());
         let input = TaskInput {
             id: id.clone(),
-            project_root: root,
+            project_root: root.clone(),
             task: saved.task,
             files: saved.files,
             check: resolve_check(&project, saved.verify.as_deref()),
+            deps: Arc::new(DepRoots::discover(&root)),
             verify: saved.verify,
             verify_env: resolve_env(&project),
             thinking_budget: send_budget,

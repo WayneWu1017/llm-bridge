@@ -12,7 +12,9 @@ use crate::tools::write::{create_file, delete_file, edit_file, move_file};
 use super::run::Run;
 
 /// Definitions of the built-in file tools plus `finish`.
-pub fn local_tool_defs() -> Vec<ToolDef> {
+pub fn local_tool_defs(has_deps: bool) -> Vec<ToolDef> {
+    // Offered only when this project has dependency sources on this machine.
+    let dep = |hint: &'static str| if has_deps { hint } else { "" };
     let def = |name: &str, description: &str, parameters: serde_json::Value| ToolDef {
         name: name.into(),
         description: description.into(),
@@ -23,7 +25,7 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
             "read_file",
             "Read a text file with line numbers (max 400 lines per call). Files over 256 KiB need start_line/end_line; find the part with grep first.",
             json!({"type": "object", "properties": {
-                "path": {"type": "string", "description": "Path relative to the repository root"},
+                "path": {"type": "string", "description": format!("Path relative to the repository root{}", dep(", or dep:<package>/<path> for a dependency's source"))},
                 "start_line": {"type": "integer", "description": "First line to show (1-based)"},
                 "end_line": {"type": "integer", "description": "Last line to show (inclusive)"}
             }, "required": ["path"]}),
@@ -32,7 +34,7 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
             "list_dir",
             "List one directory level (respects .gitignore). Directories end with /.",
             json!({"type": "object", "properties": {
-                "path": {"type": "string", "description": "Directory relative to the root; default ."}
+                "path": {"type": "string", "description": format!("Directory relative to the root; default .{}", dep(", or \"dep:\" to list the dependencies"))}
             }}),
         ),
         def(
@@ -40,7 +42,7 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
             "Search file contents with a regex (respects .gitignore). Returns path:line: text.",
             json!({"type": "object", "properties": {
                 "pattern": {"type": "string", "description": "Regular expression"},
-                "path": {"type": "string", "description": "Limit to this file or directory"},
+                "path": {"type": "string", "description": format!("Limit to this file or directory{}", dep(", or dep:<package> to search a dependency"))},
                 "glob": {"type": "string", "description": "Only files matching this glob, e.g. *.rs"}
             }, "required": ["pattern"]}),
         ),

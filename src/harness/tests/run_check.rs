@@ -48,7 +48,7 @@ async fn check_tool_is_offered_only_with_a_check_command() {
             .iter()
             .all(|names| !names.contains(&"run_check".to_string()))
     );
-    assert!(!local_tool_defs().iter().any(|d| d.name == "run_check"));
+    assert!(!local_tool_defs(false).iter().any(|d| d.name == "run_check"));
 
     let e = env();
     let b = ScriptedBackend::new(edit_then_finish());
