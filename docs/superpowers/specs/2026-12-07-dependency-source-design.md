@@ -1,7 +1,7 @@
 # 唯讀查看相依套件原始碼（`dep:` 路徑）
 
 日期：2026-12-07
-狀態：已核准（2026-12-07）
+狀態：已實作（PR #24，2026-12-07）
 相關：`2026-11-30-local-llm-mcp-design.md`（本體：沙箱）、`2026-12-07-run-check-design.md`、`2026-12-07-file-delete-move-design.md`、`2026-12-07-show-changes-design.md`
 
 ## 1. 目的
