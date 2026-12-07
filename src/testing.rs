@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::llm::{
     ChatBackend, ChatFuture, ChatMessage, ChatOutcome, ChatRequest, FunctionCall, LlmError,
-    ProgressFn, StreamPhase, ToolCall,
+    ModelsFuture, ProgressFn, StreamPhase, ToolCall,
 };
 
 static CALL_ID: AtomicUsize = AtomicUsize::new(0);
@@ -106,6 +106,12 @@ pub struct ScriptedBackend {
     pub tool_names: Mutex<Vec<Vec<String>>>,
     /// Every request's `thinking_budget`, in call order.
     pub budgets: Mutex<Vec<Option<u32>>>,
+    /// Every request's `model`, in call order.
+    pub models_used: Mutex<Vec<String>>,
+    /// What `models()` answers; None = it fails.
+    model_list: Mutex<Option<Vec<String>>>,
+    /// How many times `models()` was called.
+    pub models_calls: AtomicUsize,
     /// Sleep before answering each call.
     pub delay: Duration,
     active: AtomicUsize,
@@ -119,6 +125,11 @@ impl ScriptedBackend {
             script: Mutex::new(script.into()),
             ..Default::default()
         }
+    }
+
+    pub fn with_models(self, models: Vec<String>) -> Self {
+        *self.model_list.lock().unwrap() = Some(models);
+        self
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
@@ -137,6 +148,17 @@ impl ScriptedBackend {
 }
 
 impl ChatBackend for ScriptedBackend {
+    fn models<'a>(&'a self) -> ModelsFuture<'a> {
+        Box::pin(async move {
+            self.models_calls.fetch_add(1, Ordering::SeqCst);
+            self.model_list
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| LlmError::BadResponse("no model list in this script".into()))
+        })
+    }
+
     /// Reports one `Thinking` and one `Writing` delta per call, like a short streamed answer.
     fn chat<'a>(&'a self, req: ChatRequest<'a>, progress: ProgressFn<'a>) -> ChatFuture<'a> {
         Box::pin(async move {
@@ -148,6 +170,7 @@ impl ChatBackend for ScriptedBackend {
                 .unwrap()
                 .push(req.reasoning_effort.map(String::from));
             self.budgets.lock().unwrap().push(req.thinking_budget);
+            self.models_used.lock().unwrap().push(req.model.to_string());
             self.tool_names
                 .lock()
                 .unwrap()

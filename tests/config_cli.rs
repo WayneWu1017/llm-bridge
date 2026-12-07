@@ -354,6 +354,7 @@ fn config_never_writes_the_override_keys() {
     for key in [
         "send_reasoning_effort",
         "send_thinking_budget",
+        "model_switch",
         "reasoning_effort",
         "thinking_budget",
     ] {
@@ -369,6 +370,14 @@ fn usage_text_lists_the_current_question_order() {
         stderr.contains("server 類型、base_url、api key、model"),
         "{stderr}"
     );
+    assert!(stderr.contains("--server <strata|basalt|"), "{stderr}");
+}
+
+#[test]
+fn help_lists_basalt_as_a_server_type() {
+    let (_d, cfg) = tmp();
+    let help = text(&run(&cfg, &["config", "--help"])).0;
+    assert!(help.contains("basalt"), "{help}");
 }
 
 #[test]
@@ -442,4 +451,17 @@ fn an_invalid_server_is_not_repaired_by_other_edits() {
         assert!(stderr.contains("llamacpp"), "{stderr}");
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), body);
     }
+}
+
+#[test]
+fn server_flag_accepts_basalt_and_resets_the_address() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "basalt"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("server = \"basalt\""), "{after}");
+    assert!(after.contains("http://127.0.0.1:8080/v1"), "{after}");
+    let shown = text(&run(&cfg, &["config", "--show"])).0;
+    assert!(shown.contains("server: basalt"), "{shown}");
+    assert!(shown.contains("model switching=yes"), "{shown}");
 }

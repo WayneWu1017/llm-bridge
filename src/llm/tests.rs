@@ -22,6 +22,7 @@ fn req<'a>(
     reasoning_effort: Option<&'a str>,
 ) -> ChatRequest<'a> {
     ChatRequest {
+        model: "iq3_s",
         messages,
         tools,
         reasoning_effort,
@@ -217,6 +218,85 @@ impl wiremock::Match for NoKey {
             .map(|v| v.get(self.0).is_none())
             .unwrap_or(false)
     }
+}
+
+#[tokio::test]
+async fn sends_the_requested_model_not_the_configured_one() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(serde_json::json!({"model": "qwen4"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(strata_tool_call_response()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = LlmClient::new(
+        &cfg(&format!("{}/v1", server.uri())),
+        Duration::from_secs(5),
+    );
+    let messages = [ChatMessage::user("x")];
+    let request = ChatRequest {
+        model: "qwen4",
+        ..req(&messages, &[], None)
+    };
+    client.chat(request, &|_| {}).await.unwrap();
+}
+
+/// A request that carries a thinking budget of 64.
+fn budget_req(messages: &[ChatMessage]) -> ChatRequest<'_> {
+    ChatRequest {
+        thinking_budget: Some(64),
+        ..req(messages, &[], Some("low"))
+    }
+}
+
+fn server_cfg(url: &str, server: crate::server_kind::ServerKind) -> LlmConfig {
+    LlmConfig { server, ..cfg(url) }
+}
+
+#[tokio::test]
+async fn basalt_budget_is_sent_as_reasoning_budget_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({"reasoning_budget_tokens": 64}),
+        ))
+        .and(NoKey("thinking_budget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(strata_tool_call_response()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = format!("{}/v1", server.uri());
+    let client = LlmClient::new(
+        &server_cfg(&url, crate::server_kind::ServerKind::Basalt),
+        Duration::from_secs(5),
+    );
+    client
+        .chat(budget_req(&[ChatMessage::user("x")]), &|_| {})
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn strata_budget_keeps_its_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({"thinking_budget": 64}),
+        ))
+        .and(NoKey("reasoning_budget_tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(strata_tool_call_response()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = format!("{}/v1", server.uri());
+    let client = LlmClient::new(
+        &server_cfg(&url, crate::server_kind::ServerKind::Strata),
+        Duration::from_secs(5),
+    );
+    client
+        .chat(budget_req(&[ChatMessage::user("x")]), &|_| {})
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

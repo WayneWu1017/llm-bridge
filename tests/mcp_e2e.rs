@@ -35,11 +35,20 @@ async fn start() -> Harness {
 
 /// `extra_llm`: more `[llm]` lines for the config file (e.g. `server = "ollama"`).
 async fn start_with(extra_llm: &str) -> Harness {
+    start_full(extra_llm, &["iq3_s"]).await
+}
+
+/// Like `start_with`, with the model ids the mock server lists on `/v1/models`.
+async fn start_full(extra_llm: &str, listed: &[&str]) -> Harness {
     let mock = MockServer::start().await;
+    let data: Vec<serde_json::Value> = listed
+        .iter()
+        .map(|id| json!({"id": id, "object": "model"}))
+        .collect();
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "object": "list", "data": [{"id": "iq3_s", "object": "model"}]
+            "object": "list", "data": data
         })))
         .mount(&mock)
         .await;
@@ -236,6 +245,31 @@ async fn e2e_bridge_status_shows_what_is_sent() {
 }
 
 #[tokio::test]
+async fn e2e_bridge_status_shows_model_switching() {
+    let h = start().await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(t.contains("model switching: no (server type table)"), "{t}");
+    assert!(t.contains("default model: iq3_s"), "{t}");
+
+    let h = start_full(BASALT, &["flash-next", "qwen4"]).await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(
+        t.contains("model switching: yes (server type table)"),
+        "{t}"
+    );
+    assert!(t.contains("default model: flash-next"), "{t}");
+    assert!(t.contains("models: flash-next, qwen4"), "{t}");
+
+    let h = start_with(
+        "server = \"ollama\"
+model_switch = true",
+    )
+    .await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(t.contains("model switching: yes (config override)"), "{t}");
+}
+
+#[tokio::test]
 async fn e2e_delegate_accepts_new_params() {
     let h = start().await;
     let root = h.project.path().to_string_lossy().into_owned();
@@ -250,6 +284,7 @@ async fn e2e_delegate_accepts_new_params() {
     assert!(report.contains("status: success"), "{report}");
     assert!(report.contains("/5 tool calls"), "{report}");
     assert!(report.contains("reasoning low"), "{report}");
+    assert!(report.contains("local model: iq3_s (strata)"), "{report}");
     let bodies = h._mock.received_requests().await.unwrap();
     let chats: Vec<serde_json::Value> = bodies
         .iter()
@@ -293,8 +328,32 @@ async fn e2e_strata_requests_keep_reasoning_fields() {
     let h = start().await;
     let (_, chats) = delegate_low(&h).await;
     for b in chats {
+        assert_eq!(b["model"], "iq3_s", "{b}");
         assert_eq!(b["reasoning_effort"], "low", "{b}");
         assert_eq!(b["thinking_budget"], 4096, "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_strata_request_body_has_exactly_the_old_keys() {
+    let h = start().await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        let mut keys: Vec<&str> = b.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "messages",
+                "model",
+                "reasoning_effort",
+                "stream",
+                "stream_options",
+                "thinking_budget",
+                "tools"
+            ],
+            "{b}"
+        );
     }
 }
 
@@ -317,6 +376,85 @@ async fn e2e_ollama_override_sends_effort_only() {
         assert_eq!(b["reasoning_effort"], "low", "{b}");
         assert!(b.get("thinking_budget").is_none(), "{b}");
     }
+}
+
+#[tokio::test]
+async fn e2e_basalt_requests_use_reasoning_budget_tokens() {
+    let h = start_with("server = \"basalt\"").await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        assert_eq!(b["reasoning_effort"], "low", "{b}");
+        assert_eq!(b["reasoning_budget_tokens"], 4096, "{b}");
+        assert!(b.get("thinking_budget").is_none(), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_other_with_budget_override_still_sends_thinking_budget() {
+    let h = start_with(
+        "server = \"other\"
+send_reasoning_effort = true
+send_thinking_budget = true",
+    )
+    .await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        assert_eq!(b["thinking_budget"], 4096, "{b}");
+        assert!(b.get("reasoning_budget_tokens").is_none(), "{b}");
+    }
+}
+
+const BASALT: &str = "server = \"basalt\"
+model = \"flash-next\"";
+
+/// `delegate_task` with a `model`; returns the tool result.
+async fn delegate_model(h: &Harness, model: &str) -> CallToolResult {
+    let root = h.project.path().to_string_lossy().into_owned();
+    call(
+        h,
+        "delegate_task",
+        json!({"project_root": root, "task": "change hello to bye", "wait_secs": 30,
+               "model": model}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn e2e_basalt_delegate_with_model_uses_it() {
+    let h = start_full(BASALT, &["flash-next", "qwen4"]).await;
+    let r = delegate_model(&h, "qwen4").await;
+    let report = text(&r);
+    assert!(report.contains("status: success"), "{report}");
+    assert!(report.contains("local model: qwen4 (basalt)"), "{report}");
+    let chats: Vec<serde_json::Value> = h
+        ._mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/chat/completions"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert!(!chats.is_empty());
+    for b in chats {
+        assert_eq!(b["model"], "qwen4", "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_strata_rejects_a_different_model() {
+    let h = start().await;
+    let r = delegate_model(&h, "qwen4").await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("strata"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn e2e_unlisted_model_error_lists_the_names() {
+    let h = start_full(BASALT, &["flash-next", "qwen4"]).await;
+    let r = delegate_model(&h, "nope").await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("flash-next, qwen4"), "{}", text(&r));
 }
 
 #[tokio::test]

@@ -104,16 +104,17 @@ PATH = 'C:\Users\me\flutter\bin;${PATH}'   # 單引號：反斜線照字面
 
 ## 接其他 server
 
-llm-bridge 講的是 OpenAI 相容 API，Strata 以外的 server 也可以接：`llm-bridge config` 選 server 類型就會套用該類型的預設位址，並決定要不要送 `reasoning_effort` 和 `thinking_budget`（見下一節）。**只有 Strata 是實測過的**；其他類型的行為都還沒測，表裡寫「待測」。
+llm-bridge 講的是 OpenAI 相容 API，Strata 以外的 server 也可以接：`llm-bridge config` 選 server 類型就會套用該類型的預設位址，並決定要不要送 `reasoning_effort` 和 `thinking_budget`（見下一節）。**只有 Strata 和 Basalt 是實測過的**；其他類型的行為都還沒測，表裡寫「待測」。
 
-| 類型 | 預設位址 | reasoning_effort | thinking_budget | 測試狀態 | 注意 |
-|---|---|---|---|---|---|
-| `strata` | `http://127.0.0.1:47831/v1` | 送 | 送 | 實測 | — |
-| `ollama` | `http://127.0.0.1:11434/v1` | 不送 | 不送 | 待測；文件說支援 `reasoning_effort` | api key 會被忽略 |
-| `llamacpp` | `http://127.0.0.1:8080/v1` | 不送 | 不送 | 待測；`reasoning_effort` 是否生效看版本 | **啟動要加 `--jinja`，否則 tool calling 不能用**；預設埠以 `llama-server --help` 為準 |
-| `lmstudio` | `http://127.0.0.1:1234/v1` | 不送 | 不送 | 待測 | tool use 要 LM Studio 0.3.6 以上 |
-| `vllm` | `http://127.0.0.1:8000/v1` | 不送 | 不送 | 待測 | 啟動時要開 tool calling 和對應的 parser |
-| `other` | 無（必須自己填） | 不送 | 不送 | 待測 | 嚴格的 server（例如 OpenAI 官方）只接受特定模型的 `reasoning_effort` |
+| 類型 | 預設位址 | reasoning_effort | 思考預算（送的鍵） | 依任務換模型 | 測試狀態 | 注意 |
+|---|---|---|---|---|---|---|
+| `strata` | `http://127.0.0.1:47831/v1` | 送 | 送（`thinking_budget`） | 否（實測：沒載入的模型回 404） | 實測 | — |
+| `basalt` | `http://127.0.0.1:8080/v1` | 送 | 送（`reasoning_budget_tokens`） | 是 | 實測（2026-12-07）：`reasoning_effort`、`reasoning_budget_tokens` 與依任務換模型都已測 | 見下面的「Basalt」 |
+| `ollama` | `http://127.0.0.1:11434/v1` | 不送 | 不送 | 否（待測） | 待測；文件說支援 `reasoning_effort` | api key 會被忽略 |
+| `llamacpp` | `http://127.0.0.1:8080/v1` | 不送 | 不送 | 否（待測） | 待測；`reasoning_effort` 是否生效看版本 | **啟動要加 `--jinja`，否則 tool calling 不能用**；預設埠以 `llama-server --help` 為準 |
+| `lmstudio` | `http://127.0.0.1:1234/v1` | 不送 | 不送 | 否（待測） | 待測 | tool use 要 LM Studio 0.3.6 以上 |
+| `vllm` | `http://127.0.0.1:8000/v1` | 不送 | 不送 | 否（待測） | 待測 | 啟動時要開 tool calling 和對應的 parser |
+| `other` | 無（必須自己填） | 不送 | 不送（開了會用 `thinking_budget`） | 否（待測） | 待測 | 嚴格的 server（例如 OpenAI 官方）只接受特定模型的 `reasoning_effort` |
 
 沒有 `server` 這個鍵的舊設定檔等於 `strata`，送出去的請求跟以前一樣。
 
@@ -122,11 +123,29 @@ llm-bridge 講的是 OpenAI 相容 API，Strata 以外的 server 也可以接：
 ```toml
 send_reasoning_effort = true   # 或 false；不設就照上表
 send_thinking_budget = true
+model_switch = true            # 允許 delegate_task 指定別的模型；不設就照上表
 ```
 
-這兩個鍵只決定「送不送」；送什麼值仍由 `reasoning_effort`、`thinking_budget` 和任務的 `reasoning` 決定，而 `reasoning_effort = ""`、`thinking_budget = 0` 照舊表示不送。雲端 agent 在 `delegate_task` 傳的 `reasoning` 在不送的 server 上會被忽略；報告裡的 `local model: reasoning default` 就代表這次沒有送這個欄位。`bridge_status` 和 `llm-bridge config --show` 的 `sends:` 那行會顯示目前實際會送哪些欄位。
+前兩個鍵只決定「送不送」（送哪個鍵由類型決定）；`model_switch` 決定能不能依任務換模型。送什麼值仍由 `reasoning_effort`、`thinking_budget` 和任務的 `reasoning` 決定，而 `reasoning_effort = ""`、`thinking_budget = 0` 照舊表示不送。雲端 agent 在 `delegate_task` 傳的 `reasoning` 在不送的 server 上會被忽略；報告裡 `local model:` 那行的 `reasoning default`（例如 `local model: iq3_s (ollama), reasoning default, ...`）就代表這次沒有送這個欄位。`bridge_status` 和 `llm-bridge config --show` 的 `sends:` 那行會顯示目前實際會送哪些欄位。
 
 測過任何一種（不管能不能用），歡迎回報結果，表格會跟著更新。
+
+### Basalt
+
+[Basalt](https://github.com/jesdga95/basalt) 是 Strata 的分支，依請求的 `model` 欄位換模型（一次只載一個）。
+
+- `basalt_config.json` 的 `models` 要把每個想用的模型都列進去，並各給別名，例如 `qwen4`、`flash-next`。bridge 的 `model` 填別名：
+
+  ```toml
+  [llm]
+  server = "basalt"
+  model = "qwen4"
+  ```
+
+- 思考預算由 llm-bridge 依任務的 `reasoning` 等級送（`reasoning_budget_tokens`），不用另外寫在 Basalt 的設定檔裡。
+- 雲端 agent 可以在 `delegate_task` 傳 `model`，只用在 `bridge_status` 顯示 `model switching: yes` 的時候。名字要是 `/v1/models` 列出的其中一個；不在名單內，或是引擎不能換（例如 Strata），會直接回錯誤，不會默默改用別的模型。`continue_task` 沿用任務原本的模型。
+- 換模型要重新載入：報告的耗時包含等待載入的時間。實測（RTX 5060 Ti）qwen4 → flash-next 約 35 秒、flash-next → qwen4 約 27 秒。換載期間 Basalt 先送出 HTTP 標頭（約 10 秒），之後每 10 秒送一次 keep-alive，所以不會碰到 `request_timeout_secs`；`/v1/models` 在換載時也立刻回應。兩個不同模型的任務同時跑，Basalt 會來回換載、兩邊都變慢，所以比較模型時一次只跑一個模型的任務。
+- Windows 上 Basalt 不能把模型停放在 RAM，每次換模型都從磁碟重新載入。
 
 ## thinking 等級（速度與品質）
 
@@ -250,7 +269,7 @@ status: success
 changed: src/lib.rs (+18 -3)
 verify: `cargo test --quiet` passed
 work: 8 model turns, 9/40 tool calls, 1/3 verify attempts, 1m05s
-local model: reasoning medium, peak context 7.2k tokens, output 2.4k tokens (reasoning 1.1k)
+local model: iq3_s (strata), reasoning medium, peak context 7.2k tokens, output 2.4k tokens (reasoning 1.1k)
 note: parse_percent now returns Result ...
 ```
 

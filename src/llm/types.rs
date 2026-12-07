@@ -87,6 +87,8 @@ impl Serialize for ToolDef {
 /// One chat completion request.
 #[derive(Debug, Clone, Copy)]
 pub struct ChatRequest<'a> {
+    /// The `model` the request names.
+    pub model: &'a str,
     pub messages: &'a [ChatMessage],
     pub tools: &'a [ToolDef],
     /// Sent as `reasoning_effort` when set.
@@ -129,7 +131,19 @@ pub enum LlmError {
 
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<ChatOutcome, LlmError>> + Send + 'a>>;
 
+pub type ModelsFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<String>, LlmError>> + Send + 'a>>;
+
 /// Anything that can run one chat completion. Object-safe so tasks can hold `Arc<dyn ChatBackend>`.
 pub trait ChatBackend: Send + Sync {
     fn chat<'a>(&'a self, req: ChatRequest<'a>, progress: ProgressFn<'a>) -> ChatFuture<'a>;
+
+    /// The model names the server offers (`GET /models`).
+    fn models<'a>(&'a self) -> ModelsFuture<'a> {
+        Box::pin(async {
+            Err(LlmError::BadResponse(
+                "this backend cannot list models".into(),
+            ))
+        })
+    }
 }

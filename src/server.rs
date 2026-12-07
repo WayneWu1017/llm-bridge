@@ -39,6 +39,10 @@ pub struct DelegateParams {
     /// accept this field.
     #[serde(default)]
     pub reasoning: Option<Reasoning>,
+    /// Only set this when bridge_status says model switching is supported; naming a model
+    /// other than the default on a server that cannot switch returns an error.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Tool-call budget for this task (default and maximum: the server's limit, 40).
     /// 15 for a change in one file; 30-40 when several files are involved or it has to read
     /// a few files first. A budget that is too small only ends the task early.
@@ -149,6 +153,7 @@ impl Bridge {
             files: p.files.unwrap_or_default(),
             verify: p.verify,
             reasoning: p.reasoning.map(|r| r.as_str().to_string()),
+            model: p.model,
             max_tool_calls: p.max_tool_calls,
             timeout_secs: p.timeout_secs,
         };
@@ -258,10 +263,13 @@ impl Bridge {
             let lines: Vec<String> = active.iter().map(|s| status_line(s, now)).collect();
             format!("active tasks:\n{}", lines.join("\n"))
         };
+        let llm = self.manager.llm_config();
         ok(format!(
-            "local model: {}\n{}\n{reach}\n{tasks}",
+            "local model: {}\n{}\ndefault model: {}\n{}\n{reach}\n{tasks}",
             self.llm.base_url(),
-            self.manager.llm_config().sends_line()
+            llm.sends_line(),
+            llm.model,
+            llm.switching_line()
         ))
     }
 
@@ -280,7 +288,7 @@ impl Bridge {
 #[tool_handler(
     router = self.tool_router,
     name = "llm-bridge",
-    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks with a defined interface and real size (a new module, a long test suite, repetitive changes, a compile-and-fix loop). Put the definition of done in `task` and known files/symbols in `files`.\nPoor fits: edits of about 40 lines or less (do them yourself, the round trip costs more) and splitting test and implementation into two delegations (hand over both in one task).\nSize it: `reasoning: \"low\"` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`. `max_tool_calls`: 15 for one file, 30-40 for several.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id> [<task_id> ...]` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nOn gave_up or verify_failed with a diff that heads the right way, call continue_task instead of starting over.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
+    instructions = "Delegates coding work to a local model to save cloud quota.\nGood fits: clear, local implementation tasks with a defined interface and real size (a new module, a long test suite, repetitive changes, a compile-and-fix loop). Put the definition of done in `task` and known files/symbols in `files`.\nPoor fits: edits of about 40 lines or less (do them yourself, the round trip costs more) and splitting test and implementation into two delegations (hand over both in one task).\nSize it: `reasoning: \"low\"` for small, fully specified changes; default `medium`; `high` only for tricky logic; avoid `none`. `max_tool_calls`: 15 for one file, 30-40 for several.\nIf the result says status: running, wait without polling: run `llm-bridge wait <task_id> [<task_id> ...]` as a background command (see AGENTS.md / CLAUDE.md), or call await_task.\nTo compare local models, pass `model` to delegate_task, but only when bridge_status says model switching is supported.\nOn gave_up or verify_failed with a diff that heads the right way, call continue_task instead of starting over.\nThe report is compact on purpose: spot-check with `git diff` on the listed files instead of re-reading everything.\nIf the change is wrong, call revert_task, or fix it yourself."
 )]
 impl ServerHandler for Bridge {}
 

@@ -72,6 +72,9 @@ pub struct SavedInput {
     pub files: Vec<String>,
     pub verify: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// The model the task runs on (resolved name); files from before this existed have none.
+    #[serde(default)]
+    pub model: Option<String>,
     pub max_tool_calls: u32,
     pub timeout_secs: u64,
 }

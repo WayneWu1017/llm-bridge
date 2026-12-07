@@ -13,8 +13,9 @@ use super::types::*;
 pub struct LlmClient {
     http: reqwest::Client,
     base_url: String,
-    model: String,
     api_key: String,
+    /// The JSON key the per-turn thinking cap goes under (depends on the server kind).
+    budget_key: &'static str,
     /// Longest wait for the next bytes (headers or stream data) before giving up.
     idle_timeout: Duration,
 }
@@ -83,8 +84,8 @@ impl LlmClient {
         LlmClient {
             http,
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
-            model: cfg.model.clone(),
             api_key: cfg.api_key.clone(),
+            budget_key: cfg.server.caps().budget_field.key(),
             idle_timeout,
         }
     }
@@ -107,7 +108,7 @@ impl LlmClient {
         progress: ProgressFn<'_>,
     ) -> Result<ChatOutcome, LlmError> {
         let mut body = serde_json::json!({
-            "model": self.model,
+            "model": req.model,
             "messages": req.messages,
             "stream": true,
             "stream_options": {"include_usage": true},
@@ -120,7 +121,7 @@ impl LlmClient {
             body["reasoning_effort"] = effort.into();
         }
         if let Some(budget) = req.thinking_budget {
-            body["thinking_budget"] = budget.into();
+            body[self.budget_key] = budget.into();
         }
         let http = self.auth(
             self.http
@@ -244,5 +245,9 @@ fn plain_outcome(resp: CompletionResponse) -> Result<ChatOutcome, LlmError> {
 impl ChatBackend for LlmClient {
     fn chat<'a>(&'a self, req: ChatRequest<'a>, progress: ProgressFn<'a>) -> ChatFuture<'a> {
         Box::pin(self.complete(req, progress))
+    }
+
+    fn models<'a>(&'a self) -> ModelsFuture<'a> {
+        Box::pin(self.list_models())
     }
 }
