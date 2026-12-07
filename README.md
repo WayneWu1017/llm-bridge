@@ -12,7 +12,7 @@
 雲端 agent 只要交代一句話，地端模型會自己找 context、直接改檔、跑驗證，最後回傳一份精簡報告：狀態、改了哪些檔、驗證結果、一段說明。雲端不用把 code 讀進來再寫出去。
 
 設計文件：[`docs/superpowers/specs/`](docs/superpowers/specs/)（本體、單一專案 init、委派調校）  
-實測報告：[`docs/reports/`](docs/reports/README.md)（各專案雲地協作效益、缺點與實測紀錄）
+實測報告：[`docs/reports/`](docs/reports/README.md)（[現場實測](docs/reports/field/README.md)：各專案雲地協作效益與缺點；[模型比較](docs/reports/model-comparison/README.md)：同一批任務換地端模型的對照）
 
 ## 安裝
 
@@ -229,7 +229,7 @@ status: running
 now: model thinking (2.1k tokens this turn)
 progress: turn 18, tool calls 23/40, verify 1/3, 6m12s of 30m00s
 context: 46.3k tokens
-last tool: edit_file mobile/lib/awl/awl_word_bank_view.dart
+last tool: edit_file src/parser.rs
 To wait without polling, run `llm-bridge wait 01a2...` as a background command ...
 ```
 
@@ -275,7 +275,7 @@ note: parse_percent now returns Result ...
 - 測試和實作放在同一個任務裡，不要拆成「先派 RED、再派實作」兩次委派，除非你一定要先看到失敗的狀態。拆開會讓來回次數加倍。
 - 地端偶爾會寫錯（位元欄位、不熟的語法），報告裡的 verify 結果和 `git diff` 抽檢還是要看，不要因為「已經委派了」就跳過。
 
-這幾條來自一次實測：11 筆任務、約 1,900 行有效程式碼由地端寫完，詳見 [docs/reports/2026-12-04-v0.1.0-rust-tauri-windows-service.md](docs/reports/2026-12-04-v0.1.0-rust-tauri-windows-service.md)。節省的主要是地端消化掉的「讀檔、改碼、編譯失敗、再改」迴圈，這些迴圈不會堆進雲端的對話 context；但細拆的委派和需要雲端兜底的錯誤會抵銷一部分，所以派法決定淨省多少。
+這幾條來自一次實測：11 筆任務、約 1,900 行有效程式碼由地端寫完，詳見 [docs/reports/field/2026-12-04-v0.1.0-rust-tauri-windows-service.md](docs/reports/field/2026-12-04-v0.1.0-rust-tauri-windows-service.md)。節省的主要是地端消化掉的「讀檔、改碼、編譯失敗、再改」迴圈，這些迴圈不會堆進雲端的對話 context；但細拆的委派和需要雲端兜底的錯誤會抵銷一部分，所以派法決定淨省多少。
 
 ## 地端模型能做的事
 
