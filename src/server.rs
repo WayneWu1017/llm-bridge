@@ -263,10 +263,13 @@ impl Bridge {
             let lines: Vec<String> = active.iter().map(|s| status_line(s, now)).collect();
             format!("active tasks:\n{}", lines.join("\n"))
         };
+        let llm = self.manager.llm_config();
         ok(format!(
-            "local model: {}\n{}\n{reach}\n{tasks}",
+            "local model: {}\n{}\ndefault model: {}\n{}\n{reach}\n{tasks}",
             self.llm.base_url(),
-            self.manager.llm_config().sends_line()
+            llm.sends_line(),
+            llm.model,
+            llm.switching_line()
         ))
     }
 

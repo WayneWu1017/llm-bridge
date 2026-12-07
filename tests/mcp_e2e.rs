@@ -245,6 +245,31 @@ async fn e2e_bridge_status_shows_what_is_sent() {
 }
 
 #[tokio::test]
+async fn e2e_bridge_status_shows_model_switching() {
+    let h = start().await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(t.contains("model switching: no (server type table)"), "{t}");
+    assert!(t.contains("default model: iq3_s"), "{t}");
+
+    let h = start_full(BASALT, &["flash-next", "qwen4"]).await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(
+        t.contains("model switching: yes (server type table)"),
+        "{t}"
+    );
+    assert!(t.contains("default model: flash-next"), "{t}");
+    assert!(t.contains("models: flash-next, qwen4"), "{t}");
+
+    let h = start_with(
+        "server = \"ollama\"
+model_switch = true",
+    )
+    .await;
+    let t = text(&call(&h, "bridge_status", json!({})).await);
+    assert!(t.contains("model switching: yes (config override)"), "{t}");
+}
+
+#[tokio::test]
 async fn e2e_delegate_accepts_new_params() {
     let h = start().await;
     let root = h.project.path().to_string_lossy().into_owned();
