@@ -124,9 +124,61 @@ Basalt 的回應沒有 reasoning tokens 的分項，所以這份報告沒有「�
 - **樣本小**：每格只有 `2` 次，總共 `6` 個任務、`24` 次。`12/12` 對 `11/12` 是方向，不是統計結論；flash-next 唯一一次失敗也可能只是這次的隨機結果。
 - **模型與量化都不同**：`qwen4-nvfp4` 是 35B（A3B）配 `NVFP4`，`flash-next-iq2xs` 是約 125B 配 `IQ2_XS`（Unsloth 動態量化，檔案 79.9 GB），差異無法分開歸因。不能由這份結果推論「Flash-Next 比 Qwen4 差」；它只說明在這台機器、這個引擎上，這兩個模型檔的表現。
 - **與 2026-12-05 的報告不能直接比**：那份在 `strata` 上用 `iq3_s`（`Qwen3.8-Flash-Next IQ3_S`）與 `qwen4-35b-a3b-ud-q4_k_xl`；這份是不同引擎、不同量化，兩份的數字不要放在一起算差異。
-- **這份也無法說明差異來自引擎、量化還是工具。** 兩份報告之間，llm-bridge 本身也多了 `run_check`、`delete_file`／`move_file` 與 `dep:` 唯讀路徑這幾個工具（都是 12-05 之後才加的）。這份裡 qwen4 的 12 次都用了 `run_check`，flash-next 只有 A 的兩次完全沒用（正好是這批最差的兩次，一次失敗、一次靠上限後的 verify 才過），這是相關，不是因果；沒看到任何一次用到 `dep:` 路徑。要分開這幾個因素，需要用新版 llm-bridge 在 Strata 上重跑（相同模型與量化）。
+- **這份也無法說明差異來自引擎、量化還是工具。** 兩份報告之間，llm-bridge 本身也多了 `run_check`、`delete_file`／`move_file` 與 `dep:` 唯讀路徑這幾個工具（都是 12-05 之後才加的）。這份裡 qwen4 的 12 次都用了 `run_check`，flash-next 只有 A 的兩次完全沒用（正好是這批最差的兩次，一次失敗、一次靠上限後的 verify 才過），這是相關，不是因果；沒看到任何一次用到 `dep:` 路徑。這幾個因素在 [§6](#6-補測新版-llm-bridge-在-strata-上重跑) 用新版 llm-bridge 在 Strata 上重跑後已經分開了一部分。
 - **任務描述寫得很具體**：描述幾乎把介面、行為甚至文案都列出來，測試也在專案裡。含糊的描述、沒有測試的任務，結果可能不同。
 - **沒有雲端 agent**：量不到雲端的規劃、審查、等待輪詢的消耗，也量不到「地端失敗後雲端接手」的成本，所以不能換算淨省多少雲端額度。
 - **技術棧有限**：只有 Rust 與 TypeScript。
 - **換載時間混在耗時裡**：flash-next 的 A 第 1 次耗時包含一次約 35 秒的換載；其他任務沒有換載。先跑完一個模型再換，這是刻意的，避免來回換載。實際上雲端 agent 若交錯委派兩個模型的任務，每次換載都會多等 `27`–`35` 秒。
 - **Basalt 沒有回報 reasoning tokens**：無法拆出思考量，輸出 tokens 是總量。
+
+## 6. 補測：新版 llm-bridge 在 Strata 上重跑
+
+上面的結果有三個因素同時變動（引擎、量化、llm-bridge 版本），所以在 Strata 上用 12-05 當時的**同一批模型檔**、**同一批任務**、**同樣的設定**（`server = "strata"`，`reasoning: low`，`thinking_budget` 預設，每格 `2` 次，依序執行），只把 llm-bridge 換成這個分支的新版（release 建置），再跑一次 `24` 次。
+
+- **測試日期**：`2026-12-07`～`2026-12-08`
+- **引擎**：`strata`；先載 qwen4 跑完 12 次，再由使用者手動換載 flash-next 跑 12 次（Strata 不能依任務換模型）
+- **模型**：`qwen4-35b-a3b-ud-q4_k_xl`（`UD-Q4_K_XL`）、`iq3_s`（`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`），都與 [2026-12-05 的報告](2026-12-05-model-comparison-real-tasks.md)相同
+- 結果同樣由腳本獨立再跑一次驗證指令並檢查測試檔，24 次都一致，沒有測試檔被改動。
+
+### 6.1 Strata + 新版 llm-bridge
+
+| 任務 | 次 | qwen4 結果 | qwen4 耗時 | qwen4 calls | flash-next 結果 | flash-next 耗時 | flash-next calls |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 1 | `success` | 40s | 15 | `success` | 132s | 21 |
+| A | 2 | `success` | 31s | 10 | `success` | 284s | 28 |
+| B | 1 | `success` | 94s | 16 | `success` | 293s | 19 |
+| B | 2 | `success` | 179s | 20 | `success` | 450s | 25 |
+| C | 1 | `success` | 60s | 22 | `success` | 233s | 23 |
+| C | 2 | `success` | 61s | 19 | `success` | 210s | 23 |
+| Y1 | 1 | `success` | 23s | 12 | `success` | 66s | 21 |
+| Y1 | 2 | `success` | 19s | 11 | `success` | 78s | 27 |
+| Y2 | 1 | `success` | 27s | 10 | `success` | 59s | 12 |
+| Y2 | 2 | `success` | 24s | 8 | `success` | 46s | 9 |
+| Y3 | 1 | `success` | 41s | 18 | `success` | 115s | 22 |
+| Y3 | 2 | `success` | 38s | 18 | `success` | 117s | 25 |
+| **合計** | | **12/12** | Rust 平均 78s、Y 平均 29s | 平均 14.9 | **12/12** | Rust 平均 267s、Y 平均 80s | 平均 21.3 |
+
+兩個模型 12 次都第一次 verify 就過。每次都用了 `run_check`（`1`–`5` 次）。
+
+### 6.2 三組條件並排（每格 6 次）
+
+| | qwen4：Strata 舊版（12-05） | qwen4：Strata 新版 | qwen4：Basalt 新版 | flash-next：Strata 舊版（12-05） | flash-next：Strata 新版 | flash-next：Basalt 新版 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 量化 | `UD-Q4_K_XL` | `UD-Q4_K_XL` | `NVFP4` | `GSQ-RCO-IQ3_S` | `GSQ-RCO-IQ3_S` | `UD-IQ2_XS` |
+| Rust 通過 | 3/6 | **6/6** | **6/6** | 6/6 | **6/6** | 5/6 |
+| Rust 第一次 verify 就過 | 1/6 | 6/6 | 5/6 | 5/6 | 6/6 | 5/6 |
+| Rust 平均耗時 | 110s | 78s | 64s | 369s | 267s | 497s |
+| Rust 平均 calls | 23 | 17.0 | 18.5 | 25 | 23.2 | 31.3 |
+| Rust 平均輸出 tokens | 10.0k | 6.9k | 6.7k | 19.0k | 14.3k | 34.3k |
+| Y 通過 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
+| Y 平均耗時 | 27s | 29s | 21s | 94s | 80s | 107s |
+| Y 平均輸出 tokens | 2.4k | 2.2k | 2.4k | 4.1k | 3.5k | 6.8k |
+
+### 6.3 從這份補測看得到的
+
+- **llm-bridge 新版本身就有明顯效果。** 同一個引擎、同一個模型檔，只換 llm-bridge 版本：qwen4 的 Rust 通過從 `3/6` 變成 `6/6`，第一次 verify 就過從 `1/6` 變成 `6/6`；12-05 在任務 B 失手的兩次，這次都過了。flash-next 本來就通過，但輸出從 `19.0k` 降到 `14.3k`，耗時從 `369s` 降到 `267s`。這個版本差包含 `run_check`、`delete_file`／`move_file`、`dep:` 路徑與其他改動，這裡分不出是哪一個，但 qwen4 這 12 次全部用了 `run_check`。
+- **qwen4 換引擎、換量化後，表現相近。** `Q4_K_XL`（Strata）對 `NVFP4`（Basalt）：Rust 平均 `78s` 對 `64s`，輸出 `6.9k` 對 `6.7k`，通過都是 `6/6`。所以 Basalt 本身不會讓模型變差，qwen4 在 Basalt 上全過，要歸因於 llm-bridge 新版，不是引擎。
+- **flash-next 在 Basalt 上的退步，是這個模型加這個 pack 才有的。** 同一份新版 llm-bridge，`GSQ-RCO-IQ3_S`（Strata）對 `UD-IQ2_XS`（Basalt）：Rust 輸出 `14.3k` 對 `34.3k`（約 2.4 倍），耗時 `267s` 對 `497s`，calls `23.2` 對 `31.3`，Y 的輸出也是 `3.5k` 對 `6.8k`。三個 Rust 任務都是 Basalt 較慢（A `132`／`284s` 對 `432`／`377s`，B `293`／`450s` 對 `507`／`662s`，C `233`／`210s` 對 `621`／`384s`）。通過 `6/6` 對 `5/6` 只差一次，不能算數。
+- **這分不開「pack／量化」與「這個引擎對這個模型的處理」。** flash-next 在 Basalt 上變差、qwen4 沒有，代表原因跟 flash-next 這個模型有關：可能是 `UD-IQ2_XS` 的量化配方，也可能是 Basalt 對這個模型的某個執行細節（例如 MTP 預測）。要區分，要在同一個引擎上換量化（例如 Basalt 上的 `UD-IQ3_XXS`，87.6 GB，這台機器的 RAM 可能載不起來），或把 Strata 的 IQ3_S 轉成 `.basalt`，這份補測沒做。
+- **「Strata 對大模型調得比較好」這個說法既不能證實也不能排除。** qwen4（35B，A3B）在兩個引擎上表現相近；較大的 flash-next 在 Strata 上較好，但這同時是量化不同。
+- **樣本仍然小。** 每格 `2` 次、每組 `6` 次，通過率的差別（`5/6` 對 `6/6`）不能當證據，耗時與輸出量的差別因為在所有任務上方向一致，才比較可信。
