@@ -4,6 +4,8 @@
 狀態：已核准（2026-12-07）
 相關：`2026-11-30-local-llm-mcp-design.md`（本體：報告與 diff）、`2026-12-07-run-check-design.md`、`2026-12-07-file-delete-move-design.md`、`2026-12-07-dependency-source-design.md`
 
+> **實作時機（2026-12-07 修訂）：暫緩，等證據。** 設計已核准，但先不排實作；開工的條件見 §9。同日修訂了 §4.1、§4.2、§4.3、§6、§7（見文末修訂紀錄）。
+
 ## 1. 目的
 
 模型改了很多檔之後，沒有地方可以回頭看「我到底改了什麼」。它只能靠對話歷史裡自己先前的 `edit_file` 呼叫去回想，或是重新 `read_file`。小模型常見的問題是改漏、改錯行、同一處改兩次、留下半套改動。
@@ -45,20 +47,22 @@ show_changes(path?)
 行為：
 
 - 沒有 `path`：回傳每個變更檔案一行（`src/a.rs (+12 -3)`，新檔與刪除沿用 `2026-12-07-file-delete-move-design.md` §3.4 的標示），接著若**全部 diff 總行數 ≤ 200**，附上所有 diff；超過就只給摘要，並加一行 `diff too long; call show_changes with a path`。
-- 有 `path`：回傳該檔案完整的 unified diff（走 `sb.resolve` 檢查路徑；該檔沒被這個任務動過就回 `no changes to <path> in this task`）。
+- 有 `path`：回傳該檔案完整的 unified diff。路徑用 `sb.lexical_path` 取得絕對路徑，再與 `touched()` 的項目比對；**不用 `sb.resolve`**，因為它對已被刪除或搬走的檔案會回「找不到」，而這些正是最需要看 diff 的檔案。該檔沒被這個任務動過就回 `no changes to <path> in this task`；`dep:` 路徑照 `lexical_path` 的行為回「唯讀」錯誤。
 - 沒有任何改動：回傳 `no changes yet`。
 - 結果走 `truncate_output`（32K 字元上限）。
+- 「只建議呼叫一次」只靠工具描述與提示詞，程式不強制。若實測看到模型濫用，再仿照 `max_check_calls` 加上限，現在不做。
 
 ### 4.2 實作
 
 - `report.rs` 的 `compute_changes(sb, touched)` 已經是需要的邏輯，直接重用：`self.rec.touched()` 取得快照、`compute_changes` 比對。
 - 唯讀、不呼叫 `before_write`、不動 manifest。
-- `dispatch()` 加一個分支；`local_tool_defs()` 加一個定義；「unknown tool」提示字串與 `local_tools_are_defined` 測試更新。
+- **用設定旗標開關，預設關閉。** `.llm-bridge.toml` 的 `show_changes = true` 才會在該專案提供這個工具（做法同 `check`：`TaskInput` 帶一個旗標，harness 據此決定工具清單與提示詞）。A/B 需要在同一個 binary 裡切換有／無，所以旗標是 §7 的前提；A/B 證明有效後再決定要不要改成預設開。
+- `dispatch()` 加一個分支；`local_tool_defs()` 在旗標開啟時多一個定義；「unknown tool」提示字串（旗標開啟時才列出）與 `local_tools_are_defined` 測試更新。
 - 每次呼叫都重新比對所有被動過的檔案，成本是讀檔加 diff，任務內最多幾十個檔，可忽略。
 
 ### 4.3 提示詞
 
-`system_prompt` 的第 5 點（完成時）前面加一條：
+只在旗標開啟時，把這句併進 `system_prompt` 現有「完成時」那一點的文字開頭，**不新增編號**（有 `run_check` 時該點已經會被重新編號，再多一個條件會讓編號組合變複雜）：
 
 > "Before finish, call show_changes once and check that every change is intended and nothing is half done."
 
@@ -76,7 +80,9 @@ show_changes(path?)
 
 ## 6. 測試
 
-- 沒改動、改了一個檔、改了多個檔、新檔、刪除檔（要等刪檔工具完成才有這個案例）。
+- 沒改動、改了一個檔、改了多個檔、新檔、刪除檔、搬移檔（`delete_file`／`move_file` 已上線，報告已有 `(new, +N)`／`(deleted, -N)` 標示）。
+- 旗標關閉：工具清單、提示詞、unknown tool 字串都與現在逐字相同；旗標開啟才出現。
+- `path` 指向已被刪除或搬走的檔案：回該檔的 diff，不是「找不到」。
 - 總 diff 剛好 200 行與超過 200 行的邊界。
 - `path` 參數：被改過的檔、沒改過的檔、跳出根目錄、`.git`、不存在。
 - 呼叫 `show_changes` 不會改變 manifest 與任何檔案（呼叫前後比對）。
@@ -84,12 +90,36 @@ show_changes(path?)
 
 ## 7. 驗收
 
-A/B 在 `docs/reports/model-comparison/` 的同一批任務上做，每組至少各跑 2 次以平均掉模型本身的隨機性：
+先確認 §9 的開工條件成立，再做 A/B。原本「用 `model-comparison` 的同一批任務、每組各跑 2 次」的設計量不出效果，原因：
 
-- 通過標準：`success` 比例不降，且「第一次 `finish` 就通過 verify」的比例上升或總 token 數下降。
+- 那批任務的測試很完整，`show_changes` 要救的是「語法沒錯、測試也沒抓到」的錯，而這批任務的設計就是讓測試抓得到。
+- 3.8 在那批任務已經是 12/12（第一次 verify 就過 11/12），沒有進步空間；qwen4 的失敗（任務 B、C）是漏想規則，看到自己的 diff 不會多想到規則。
+- 每格只有 2 次，一次差異就是 1/12，與雜訊分不開。
+- 跑那批任務的腳本不在 repo 裡，要先放進 repo（例如 `scripts/bench/`）才能重現。
+
+新的做法：
+
+- **模型**：qwen4（有失敗空間，也快：一個臂約半小時，3.8 約一個半小時）。
+- **任務**：挑沒有測試擋著、或測試較弱的任務；結果由外部腳本用獨立的測試判定，不看模型自己的 verify。
+- **次數**：每個任務每個臂至少 5 次。
+- **旗標**：同一個 binary，只切換 `show_changes`。
+- **通過標準**：獨立判定的通過率上升，且總 token 數的增加小於省下的修錯來回；`success` 比例不降。
 - 不通過就移除工具，並在這份文件把狀態改成「已被取消」並寫下數據。
 
 ## 8. 待確認
 
 - 200 行的門檻是起點。實測看模型有沒有真的讀完整份 diff，再調。
 - 要不要讓 `show_changes` 在 `finish` 被呼叫但模型從沒用過它時，自動在 `finish` 的結果前面附上摘要？這樣不用靠提示詞，但會讓 `finish` 的語意變複雜，傾向不做。
+
+## 9. 開工條件
+
+實作要等有證據顯示「看不到自己的改動」是真問題。`run_check`、`delete_file`／`move_file`、`dep:` 上線後，先累積真實使用的數據：
+
+- 失敗任務與需要雲端修補的任務，逐一分類原因：撞上限、verify 失敗、邏輯漏掉、**改漏／改錯位置／留殘渣**。只有最後一類是 `show_changes` 的目標。
+- 成功任務的工具呼叫數分布（p50、p90）。
+
+起點門檻（可調）：累積至少 20 個真實任務後，失敗或需修補的任務中有至少 3 個屬於「改漏、改錯位置、留殘渣」。達到才開始實作與 A/B；沒達到就維持暫緩。
+
+## 修訂紀錄
+
+- 2026-12-07：實作前複查。§4.1 的 `path` 改用 `lexical_path`；§4.2 加設定旗標（預設關閉）；§4.3 提示詞併入現有一點、不新增編號；§6 補刪除／搬移與旗標關閉的測試；§7 重寫 A/B 設計；新增 §9 開工條件。
