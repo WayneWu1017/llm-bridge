@@ -142,6 +142,14 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             .map_err(|e| e.to_string())?
             .ok_or_else(nothing)?;
         // The task keeps the model it started on; refuse before anything is changed.
+        if plan_model(&self.inner.config.llm, saved.model.as_deref()).is_err() {
+            let started_on = saved.model.as_deref().unwrap_or_default().trim();
+            return Err(format!(
+                "task '{id}' started on model '{started_on}', but this server ({}) cannot switch models per task; \
+set `model` in the llm-bridge config back to '{started_on}' and restart the client, or start over with delegate_task",
+                self.inner.config.llm.server.as_str()
+            ));
+        }
         let model = self.resolve_model(saved.model.as_deref()).await?;
         let root = state.project_root.clone();
         Sandbox::new(&root).map_err(|e| e.to_string())?;

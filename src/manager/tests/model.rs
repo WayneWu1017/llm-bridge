@@ -180,6 +180,9 @@ async fn continue_refuses_when_the_engine_can_no_longer_switch() {
     );
     let err = strata.continue_task(cont(&id, Some(5))).await.unwrap_err();
     assert!(err.contains("strata"), "{err}");
+    // It names the model the task started on and what to do about it.
+    assert!(err.contains("'qwen4'"), "{err}");
+    assert!(err.contains("delegate_task"), "{err}");
     let after = e.store.load(&id).unwrap().unwrap();
     assert_eq!(after.runs, before.runs);
     assert_eq!(after.status, before.status);
