@@ -10,9 +10,17 @@ use crate::verify::VerifyResult;
 /// Diffs are attached only when all of them together fit in this many lines.
 pub const MAX_INLINE_DIFF_LINES: usize = 40;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Modified,
+    Created,
+    Deleted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     pub rel: String,
+    pub kind: ChangeKind,
     pub added: usize,
     pub removed: usize,
     /// Unified diff with 3 lines of context.
@@ -70,14 +78,20 @@ pub fn compute_changes(
 ) -> Vec<FileChange> {
     use similar::{ChangeTag, TextDiff};
     let mut out = Vec::new();
-    for (abs, _existed, original) in touched {
+    for (abs, existed, original) in touched {
         let before = String::from_utf8_lossy(original.as_deref().unwrap_or_default()).into_owned();
+        let exists_now = abs.symlink_metadata().is_ok();
         let after = std::fs::read(abs)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        if before == after {
-            continue;
-        }
+        let kind = match (*existed, exists_now) {
+            (true, false) => ChangeKind::Deleted,
+            (false, true) => ChangeKind::Created,
+            // Created and removed again within the task: nothing to show.
+            (false, false) => continue,
+            (true, true) if before == after => continue,
+            (true, true) => ChangeKind::Modified,
+        };
         let rel = sb.relative(abs);
         let diff = TextDiff::from_lines(&before, &after);
         let (mut added, mut removed) = (0, 0);
@@ -88,13 +102,22 @@ pub fn compute_changes(
                 ChangeTag::Equal => {}
             }
         }
+        let old_name = match kind {
+            ChangeKind::Created => "/dev/null".to_string(),
+            _ => format!("a/{rel}"),
+        };
+        let new_name = match kind {
+            ChangeKind::Deleted => "/dev/null".to_string(),
+            _ => format!("b/{rel}"),
+        };
         let unified = diff
             .unified_diff()
             .context_radius(3)
-            .header(&format!("a/{rel}"), &format!("b/{rel}"))
+            .header(&old_name, &new_name)
             .to_string();
         out.push(FileChange {
             rel,
+            kind,
             added,
             removed,
             diff: unified,
@@ -121,7 +144,11 @@ pub fn render(
     } else {
         let list: Vec<String> = changes
             .iter()
-            .map(|c| format!("{} (+{} -{})", c.rel, c.added, c.removed))
+            .map(|c| match c.kind {
+                ChangeKind::Modified => format!("{} (+{} -{})", c.rel, c.added, c.removed),
+                ChangeKind::Created => format!("{} (new, +{})", c.rel, c.added),
+                ChangeKind::Deleted => format!("{} (deleted, -{})", c.rel, c.removed),
+            })
             .collect();
         lines.push(format!("changed: {}", list.join(", ")));
     }
@@ -238,6 +265,7 @@ mod tests {
     fn change(rel: &str, diff_lines: usize) -> FileChange {
         FileChange {
             rel: rel.into(),
+            kind: ChangeKind::Modified,
             added: diff_lines,
             removed: 0,
             diff: (0..diff_lines).map(|i| format!("+l{i}\n")).collect(),
@@ -320,6 +348,7 @@ mod tests {
         assert_eq!((changes[0].added, changes[0].removed), (2, 1));
         assert!(changes[0].diff.contains("-b"));
         assert!(changes[0].diff.contains("+B"));
+        assert_eq!(changes[0].kind, ChangeKind::Modified);
     }
 
     #[test]
@@ -329,6 +358,86 @@ mod tests {
         let abs = sb.resolve("src/n.txt").unwrap();
         let changes = compute_changes(&sb, &[(abs, false, None)]);
         assert_eq!((changes[0].added, changes[0].removed), (2, 0));
+        assert_eq!(changes[0].kind, ChangeKind::Created);
+        assert!(changes[0].diff.contains("--- /dev/null"));
+    }
+
+    #[test]
+    fn deleted_file_is_reported_as_deleted() {
+        let (_d, sb) = project();
+        let abs = sb.resolve_new("src/gone.txt").unwrap();
+        let changes = compute_changes(
+            &sb,
+            &[(
+                abs,
+                true,
+                Some(
+                    b"a
+b
+"
+                    .to_vec(),
+                ),
+            )],
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Deleted);
+        assert_eq!((changes[0].added, changes[0].removed), (0, 2));
+        assert!(changes[0].diff.contains("+++ /dev/null"));
+    }
+
+    #[test]
+    fn deleted_empty_file_is_still_reported() {
+        let (_d, sb) = project();
+        let abs = sb.resolve_new("src/gone.txt").unwrap();
+        let changes = compute_changes(&sb, &[(abs, true, Some(Vec::new()))]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Deleted);
+    }
+
+    #[test]
+    fn created_empty_file_is_still_reported() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/e.txt"), "").unwrap();
+        let abs = sb.resolve("src/e.txt").unwrap();
+        let changes = compute_changes(&sb, &[(abs, false, None)]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Created);
+    }
+
+    #[test]
+    fn created_then_deleted_file_is_omitted() {
+        let (_d, sb) = project();
+        let abs = sb.resolve_new("src/tmp.txt").unwrap();
+        assert!(compute_changes(&sb, &[(abs, false, None)]).is_empty());
+    }
+
+    #[test]
+    fn render_labels_new_and_deleted() {
+        let mk = |rel: &str, kind, added, removed| FileChange {
+            rel: rel.into(),
+            kind,
+            added,
+            removed,
+            diff: String::new(),
+        };
+        let changes = [
+            mk("n.rs", ChangeKind::Created, 40, 0),
+            mk("d.rs", ChangeKind::Deleted, 0, 30),
+            mk("m.rs", ChangeKind::Modified, 3, 1),
+        ];
+        let out = render(
+            "t1",
+            TaskStatus::Success,
+            &changes,
+            None,
+            None,
+            &stats(),
+            "",
+        );
+        assert!(
+            out.contains("changed: n.rs (new, +40), d.rs (deleted, -30), m.rs (+3 -1)"),
+            "{out}"
+        );
     }
 
     #[test]
