@@ -12,6 +12,8 @@ pub struct DelegateRequest {
     pub verify: Option<String>,
     /// `none` / `low` / `medium` / `high`; None = the config default.
     pub reasoning: Option<String>,
+    /// The model to run on; None = the configured one.
+    pub model: Option<String>,
     pub max_tool_calls: Option<u32>,
     pub timeout_secs: Option<u64>,
 }
@@ -73,4 +75,33 @@ pub fn request_fields(llm: &LlmConfig, requested: Option<&str>) -> (Option<Strin
         None
     };
     (effort, budget)
+}
+
+/// What a task's requested model means on this server: `Ok(None)` = run on the configured
+/// model (nothing requested, or the same name); `Ok(Some(name))` = a switch the server
+/// kind allows (still to be checked against the server's list); `Err` = it cannot switch.
+pub fn plan_model(llm: &LlmConfig, requested: Option<&str>) -> Result<Option<String>, String> {
+    let name = requested.map(str::trim).unwrap_or_default();
+    if name.is_empty() || name == llm.model {
+        return Ok(None);
+    }
+    if !llm.switches_models() {
+        return Err(format!(
+            "this server ({}) cannot switch models per task; change `model` in the llm-bridge config and restart the client",
+            llm.server.as_str()
+        ));
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// `name` must be one of the names the server lists (exact match).
+pub fn check_listed(name: &str, listed: &[String]) -> Result<(), String> {
+    if listed.iter().any(|m| m == name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "model '{name}' is not offered by the server; available: {}",
+            listed.join(", ")
+        ))
+    }
 }

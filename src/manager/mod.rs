@@ -7,8 +7,8 @@ mod start;
 mod tests;
 
 pub use request::{
-    ContinueRequest, DelegateRequest, effective_limits, effective_reasoning,
-    effective_thinking_budget, request_fields,
+    ContinueRequest, DelegateRequest, check_listed, effective_limits, effective_reasoning,
+    effective_thinking_budget, plan_model, request_fields,
 };
 
 use std::collections::HashMap;

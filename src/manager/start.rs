@@ -47,6 +47,8 @@ impl TaskManager {
         let root = sb.root().to_path_buf();
         let project = ProjectConfig::load(&root).map_err(|e| e.to_string())?;
         let verify = resolve_verify(req.verify.as_deref(), &project);
+        // Before any state is saved: a refused model must not leave a queued task behind.
+        let model = self.resolve_model(req.model.as_deref()).await?;
 
         let id = new_task_id();
         let state = TaskState {
@@ -69,7 +71,6 @@ impl TaskManager {
             req.reasoning.as_deref(),
             &self.inner.config.llm.reasoning_effort,
         );
-        let model = self.inner.config.llm.model.clone();
         self.inner
             .store
             .save_input(
@@ -140,6 +141,8 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             .load_input(&id)
             .map_err(|e| e.to_string())?
             .ok_or_else(nothing)?;
+        // The task keeps the model it started on; refuse before anything is changed.
+        let model = self.resolve_model(saved.model.as_deref()).await?;
         let root = state.project_root.clone();
         Sandbox::new(&root).map_err(|e| e.to_string())?;
         let project = ProjectConfig::load(&root).map_err(|e| e.to_string())?;
@@ -149,10 +152,6 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             Some(saved.timeout_secs),
             limits,
         );
-        let model = saved
-            .model
-            .clone()
-            .unwrap_or_else(|| self.inner.config.llm.model.clone());
         let saved = SavedInput {
             model: Some(model.clone()),
             max_tool_calls,
@@ -215,6 +214,21 @@ continue_task existed, or was cancelled before it started); use delegate_task"
         };
         self.start(state, input);
         Ok(id)
+    }
+
+    /// The model a task runs on: the configured one, or a requested one this server may switch
+    /// to and lists. Errors are meant for the cloud agent.
+    async fn resolve_model(&self, requested: Option<&str>) -> Result<String, String> {
+        let llm = &self.inner.config.llm;
+        let Some(name) = plan_model(llm, requested)? else {
+            return Ok(llm.model.clone());
+        };
+        let listed = tokio::time::timeout(Duration::from_secs(5), self.inner.backend.models())
+            .await
+            .map_err(|_| "cannot list the server's models: no answer within 5s".to_string())?
+            .map_err(|e| format!("cannot list the server's models: {e}"))?;
+        check_listed(&name, &listed)?;
+        Ok(name)
     }
 
     /// Queue the (already saved) task and run it in the background: heartbeat, waiting

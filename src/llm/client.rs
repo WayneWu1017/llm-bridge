@@ -246,4 +246,8 @@ impl ChatBackend for LlmClient {
     fn chat<'a>(&'a self, req: ChatRequest<'a>, progress: ProgressFn<'a>) -> ChatFuture<'a> {
         Box::pin(self.complete(req, progress))
     }
+
+    fn models<'a>(&'a self) -> ModelsFuture<'a> {
+        Box::pin(self.list_models())
+    }
 }

@@ -12,6 +12,7 @@ mod check;
 mod continuing;
 mod foreign;
 mod lifecycle;
+mod model;
 mod request;
 
 struct Env {

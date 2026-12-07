@@ -35,11 +35,20 @@ async fn start() -> Harness {
 
 /// `extra_llm`: more `[llm]` lines for the config file (e.g. `server = "ollama"`).
 async fn start_with(extra_llm: &str) -> Harness {
+    start_full(extra_llm, &["iq3_s"]).await
+}
+
+/// Like `start_with`, with the model ids the mock server lists on `/v1/models`.
+async fn start_full(extra_llm: &str, listed: &[&str]) -> Harness {
     let mock = MockServer::start().await;
+    let data: Vec<serde_json::Value> = listed
+        .iter()
+        .map(|id| json!({"id": id, "object": "model"}))
+        .collect();
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "object": "list", "data": [{"id": "iq3_s", "object": "model"}]
+            "object": "list", "data": data
         })))
         .mount(&mock)
         .await;
@@ -345,6 +354,59 @@ send_thinking_budget = true",
         assert_eq!(b["thinking_budget"], 4096, "{b}");
         assert!(b.get("reasoning_budget_tokens").is_none(), "{b}");
     }
+}
+
+const BASALT: &str = "server = \"basalt\"
+model = \"flash-next\"";
+
+/// `delegate_task` with a `model`; returns the tool result.
+async fn delegate_model(h: &Harness, model: &str) -> CallToolResult {
+    let root = h.project.path().to_string_lossy().into_owned();
+    call(
+        h,
+        "delegate_task",
+        json!({"project_root": root, "task": "change hello to bye", "wait_secs": 30,
+               "model": model}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn e2e_basalt_delegate_with_model_uses_it() {
+    let h = start_full(BASALT, &["flash-next", "qwen4"]).await;
+    let r = delegate_model(&h, "qwen4").await;
+    let report = text(&r);
+    assert!(report.contains("status: success"), "{report}");
+    assert!(report.contains("local model: qwen4 (basalt)"), "{report}");
+    let chats: Vec<serde_json::Value> = h
+        ._mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/chat/completions"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert!(!chats.is_empty());
+    for b in chats {
+        assert_eq!(b["model"], "qwen4", "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_strata_rejects_a_different_model() {
+    let h = start().await;
+    let r = delegate_model(&h, "qwen4").await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("strata"), "{}", text(&r));
+}
+
+#[tokio::test]
+async fn e2e_unlisted_model_error_lists_the_names() {
+    let h = start_full(BASALT, &["flash-next", "qwen4"]).await;
+    let r = delegate_model(&h, "nope").await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("flash-next, qwen4"), "{}", text(&r));
 }
 
 #[tokio::test]

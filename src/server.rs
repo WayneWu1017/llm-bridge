@@ -39,6 +39,10 @@ pub struct DelegateParams {
     /// accept this field.
     #[serde(default)]
     pub reasoning: Option<Reasoning>,
+    /// Only set this when bridge_status says model switching is supported; naming a model
+    /// other than the default on a server that cannot switch returns an error.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Tool-call budget for this task (default and maximum: the server's limit, 40).
     /// 15 for a change in one file; 30-40 when several files are involved or it has to read
     /// a few files first. A budget that is too small only ends the task early.
@@ -149,6 +153,7 @@ impl Bridge {
             files: p.files.unwrap_or_default(),
             verify: p.verify,
             reasoning: p.reasoning.map(|r| r.as_str().to_string()),
+            model: p.model,
             max_tool_calls: p.max_tool_calls,
             timeout_secs: p.timeout_secs,
         };

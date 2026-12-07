@@ -235,3 +235,51 @@ async fn continue_without_a_saved_model_uses_the_config_model() {
     let saved = e.store.load_input(&id).unwrap().unwrap();
     assert_eq!(saved.model, Some(configured));
 }
+
+fn basalt_with(model: &str) -> LlmConfig {
+    LlmConfig {
+        model: model.into(),
+        ..llm(ServerKind::Basalt)
+    }
+}
+
+#[test]
+fn plan_model_rules() {
+    let strata = llm(ServerKind::Strata);
+    for same in [None, Some(""), Some("  "), Some("iq3_s"), Some(" iq3_s ")] {
+        assert_eq!(plan_model(&strata, same), Ok(None), "{same:?}");
+    }
+    let err = plan_model(&strata, Some("qwen4")).unwrap_err();
+    assert!(err.contains("strata"), "{err}");
+
+    let basalt = basalt_with("flash-next");
+    assert_eq!(
+        plan_model(&basalt, Some(" qwen4 ")),
+        Ok(Some("qwen4".to_string()))
+    );
+    assert_eq!(plan_model(&basalt, Some("flash-next")), Ok(None));
+    assert_eq!(plan_model(&basalt, Some("   ")), Ok(None));
+
+    let ollama_on = LlmConfig {
+        model_switch: Some(true),
+        ..llm(ServerKind::Ollama)
+    };
+    assert_eq!(
+        plan_model(&ollama_on, Some("qwen4")),
+        Ok(Some("qwen4".to_string()))
+    );
+    let basalt_off = LlmConfig {
+        model_switch: Some(false),
+        ..basalt
+    };
+    assert!(plan_model(&basalt_off, Some("qwen4")).is_err());
+}
+
+#[test]
+fn check_listed_rules() {
+    let listed = vec!["flash-next".to_string(), "qwen4".to_string()];
+    assert_eq!(check_listed("qwen4", &listed), Ok(()));
+    let err = check_listed("Qwen4", &listed).unwrap_err();
+    assert!(err.contains("flash-next, qwen4"), "{err}");
+    assert!(err.contains("Qwen4"), "{err}");
+}
