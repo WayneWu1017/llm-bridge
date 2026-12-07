@@ -1,0 +1,230 @@
+use super::*;
+use crate::manager::request::DEFAULT_CONTINUE;
+
+#[tokio::test]
+async fn continue_gave_up_task_to_success() {
+    let b = Arc::new(ScriptedBackend::new(vec![
+        tool_turn("read_file", json!({"path": "src/a.txt"})),
+        edit_turn("hello", "bye"),
+        tool_turn("finish", json!({"summary": "done"})),
+    ]));
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    let first = e.mgr.wait(&id, 5).await.unwrap();
+    assert_eq!(first.status, TaskStatus::GaveUp);
+
+    let again = e.mgr.continue_task(cont(&id, Some(5))).await.unwrap();
+    assert_eq!(again, id);
+    let second = e.mgr.wait(&id, 5).await.unwrap();
+    assert_eq!(second.status, TaskStatus::Success, "{:?}", second.report);
+    let report = second.report.unwrap();
+    assert!(report.contains("run: 2"), "{report}");
+    assert_eq!(second.runs, 2);
+    // The second run's first request is the first run's conversation plus the instruction.
+    let reqs = b.requests();
+    assert_eq!(&reqs[1][..reqs[0].len()], &reqs[0][..]);
+    assert_eq!(
+        reqs[1].len(),
+        5,
+        "history of run 1 (4 messages) + the instruction"
+    );
+    assert_eq!(
+        reqs[1].last().unwrap().content.as_deref(),
+        Some(DEFAULT_CONTINUE)
+    );
+}
+
+#[tokio::test]
+async fn continue_success_task_is_allowed() {
+    let mut script = edit_and_finish();
+    script.extend([
+        edit_turn("bye", "again"),
+        tool_turn("finish", json!({"summary": "ok"})),
+    ]);
+    let e = env(Arc::new(ScriptedBackend::new(script)));
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    e.mgr.continue_task(cont(&id, None)).await.unwrap();
+    let s = e.mgr.wait(&id, 5).await.unwrap();
+    assert_eq!(s.status, TaskStatus::Success);
+    assert_eq!(
+        std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+        "again\n"
+    );
+}
+
+#[tokio::test]
+async fn continue_running_task_is_refused() {
+    let b = Arc::new(ScriptedBackend::new(edit_and_finish()).with_delay(Duration::from_secs(1)));
+    let e = env(b);
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    let err = e.mgr.continue_task(cont(&id, None)).await.unwrap_err();
+    assert!(err.contains("still"), "{err}");
+}
+
+#[tokio::test]
+async fn continue_without_history_is_refused() {
+    let e = env(Arc::new(ScriptedBackend::new(vec![])));
+    let p = git_project();
+    e.store
+        .save(&TaskState {
+            id: "old9".into(),
+            project_root: p.path().into(),
+            task: "x".into(),
+            status: TaskStatus::GaveUp,
+            report: Some("r".into()),
+            pid: 1,
+            created_at: 0,
+            heartbeat_at: 0,
+            progress: None,
+            runs: 1,
+        })
+        .unwrap();
+    let err = e.mgr.continue_task(cont("old9", None)).await.unwrap_err();
+    assert!(err.contains("nothing to continue"), "{err}");
+    assert!(e.mgr.continue_task(cont("nope", None)).await.is_err());
+}
+
+#[tokio::test]
+async fn continue_finished_task_of_another_process() {
+    let a = env(Arc::new(ScriptedBackend::new(vec![tool_turn(
+        "read_file",
+        json!({"path": "src/a.txt"}),
+    )])));
+    let p = git_project();
+    let id = a.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    assert_eq!(a.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+
+    let data = tempfile::tempdir().unwrap();
+    let other_store = TaskStore::new(data.path())
+        .unwrap()
+        .with_search_from(p.path());
+    let b = TaskManager::new(
+        Arc::new(ScriptedBackend::new(vec![
+            edit_turn("hello", "bye"),
+            tool_turn("finish", json!({"summary": "done"})),
+        ])),
+        Config::default(),
+        other_store,
+        CodegraphPool::new(None),
+        data.path().join("logs"),
+    );
+    b.continue_task(cont(&id, Some(5))).await.unwrap();
+    assert_eq!(b.wait(&id, 5).await.unwrap().status, TaskStatus::Success);
+}
+
+#[tokio::test]
+async fn continue_clamps_extra_tool_calls() {
+    let reads: Vec<_> = (0..60)
+        .map(|_| tool_turn("read_file", json!({"path": "src/a.txt"})))
+        .collect();
+    let e = env(Arc::new(ScriptedBackend::new(reads)));
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    e.mgr.wait(&id, 5).await.unwrap();
+    e.mgr.continue_task(cont(&id, Some(1000))).await.unwrap();
+    let s = e.mgr.wait(&id, 20).await.unwrap();
+    let report = s.report.unwrap();
+    assert!(report.contains("40/40 tool calls"), "{report}");
+}
+
+/// A delete in run 1 and a continue: revert still goes back to the original file.
+#[tokio::test]
+async fn continue_after_delete_keeps_one_baseline() {
+    let e = env(Arc::new(ScriptedBackend::new(vec![
+        tool_turn("delete_file", json!({"path": "src/a.txt"})),
+        tool_turn(
+            "create_file",
+            json!({"path": "src/a.txt", "content": "again
+"}),
+        ),
+        tool_turn("finish", json!({"summary": "done"})),
+    ])));
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+    assert!(!p.path().join("src/a.txt").exists());
+    e.mgr.continue_task(cont(&id, Some(5))).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    let r = e.mgr.revert(&id, false).unwrap();
+    assert_eq!(r.restored, vec!["src/a.txt".to_string()], "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+        "hello
+"
+    );
+}
+
+/// Review focus 6: two continues, then revert goes back to before the first run.
+#[tokio::test]
+async fn revert_after_two_continues_restores_the_original() {
+    let e = env(Arc::new(ScriptedBackend::new(vec![
+        edit_turn("hello", "one"),
+        edit_turn("one", "two"),
+        edit_turn("two", "three"),
+        tool_turn("finish", json!({"summary": "done"})),
+    ])));
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+    e.mgr.continue_task(cont(&id, Some(1))).await.unwrap();
+    assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+    e.mgr.continue_task(cont(&id, Some(5))).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+        "three\n"
+    );
+    let r = e.mgr.revert(&id, false).unwrap();
+    assert_eq!(r.restored, vec!["src/a.txt".to_string()], "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_continue_runs_only_once() {
+    let e = env(Arc::new(
+        ScriptedBackend::new(vec![
+            tool_turn("read_file", json!({"path": "src/a.txt"})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ])
+        .with_delay(Duration::from_millis(300)),
+    ));
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    e.mgr.wait(&id, 5).await.unwrap();
+    let (a, b) = tokio::join!(
+        e.mgr.continue_task(cont(&id, None)),
+        e.mgr.continue_task(cont(&id, None))
+    );
+    assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "{a:?} {b:?}");
+}
+
+#[tokio::test]
+async fn continue_is_refused_when_another_session_claimed_the_run() {
+    let e = env(Arc::new(ScriptedBackend::new(vec![tool_turn(
+        "read_file",
+        json!({"path": "src/a.txt"}),
+    )])));
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+    // Another session got to run 2 first.
+    assert!(e.store.claim_run(&id, 2).unwrap());
+    let err = e.mgr.continue_task(cont(&id, None)).await.unwrap_err();
+    assert!(err.contains("already being continued"), "{err}");
+}

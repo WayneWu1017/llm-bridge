@@ -1,0 +1,168 @@
+use super::*;
+
+fn fields(llm: &LlmConfig, requested: Option<&str>) -> (Option<String>, Option<u32>) {
+    request_fields(llm, requested)
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_string())
+}
+
+#[test]
+fn effective_limits_clamps() {
+    let l = Limits {
+        max_tool_calls: 40,
+        task_timeout_secs: 1800,
+        ..Limits::default()
+    };
+    assert_eq!(effective_limits(None, None, &l), (40, 1800));
+    assert_eq!(effective_limits(Some(0), Some(5), &l), (1, 60));
+    assert_eq!(effective_limits(Some(99), Some(99999), &l), (40, 1800));
+    assert_eq!(effective_limits(Some(15), Some(600), &l), (15, 600));
+    let tiny = Limits {
+        task_timeout_secs: 30,
+        ..l.clone()
+    };
+    assert_eq!(effective_limits(None, Some(120), &tiny), (40, 30));
+}
+
+#[test]
+fn effective_thinking_budget_rules() {
+    assert_eq!(effective_thinking_budget(Some("low"), 4096), Some(4096));
+    assert_eq!(effective_thinking_budget(Some("medium"), 4096), Some(4096));
+    assert_eq!(effective_thinking_budget(Some("high"), 4096), None);
+    assert_eq!(effective_thinking_budget(Some("none"), 4096), None);
+    assert_eq!(effective_thinking_budget(None, 4096), None);
+    assert_eq!(effective_thinking_budget(Some("low"), 0), None);
+}
+
+#[test]
+fn effective_reasoning_rules() {
+    assert_eq!(
+        effective_reasoning(Some("low"), "medium").as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        effective_reasoning(None, "medium").as_deref(),
+        Some("medium")
+    );
+    assert_eq!(effective_reasoning(None, ""), None);
+}
+
+#[test]
+fn request_fields_rules() {
+    let strata = llm(ServerKind::Strata);
+    assert_eq!(fields(&strata, Some("low")), (some("low"), Some(4096)));
+    assert_eq!(fields(&strata, None), (some("medium"), Some(4096)));
+    assert_eq!(fields(&strata, Some("high")), (some("high"), None));
+    assert_eq!(fields(&strata, Some("none")), (some("none"), None));
+    let no_cap = LlmConfig {
+        thinking_budget: 0,
+        ..strata.clone()
+    };
+    assert_eq!(fields(&no_cap, Some("low")), (some("low"), None));
+
+    let ollama = llm(ServerKind::Ollama);
+    assert_eq!(fields(&ollama, Some("low")), (None, None));
+    let effort_on = LlmConfig {
+        send_reasoning_effort: Some(true),
+        ..ollama.clone()
+    };
+    assert_eq!(fields(&effort_on, Some("low")), (some("low"), None));
+    let budget_on = LlmConfig {
+        send_thinking_budget: Some(true),
+        ..ollama.clone()
+    };
+    assert_eq!(fields(&budget_on, Some("low")), (None, Some(4096)));
+    let effort_off = LlmConfig {
+        send_reasoning_effort: Some(false),
+        ..strata.clone()
+    };
+    assert_eq!(fields(&effort_off, Some("low")), (None, Some(4096)));
+}
+
+#[test]
+fn override_cannot_send_an_empty_reasoning_effort() {
+    let cfg = LlmConfig {
+        send_reasoning_effort: Some(true),
+        reasoning_effort: String::new(),
+        ..llm(ServerKind::Ollama)
+    };
+    assert_eq!(fields(&cfg, None), (None, None));
+    assert_eq!(fields(&cfg, Some("low")), (some("low"), None));
+}
+
+#[tokio::test]
+async fn delegate_on_ollama_sends_no_reasoning_fields() {
+    let b = Arc::new(ScriptedBackend::new(edit_and_finish()));
+    let e = env_with(
+        b.clone(),
+        Config {
+            llm: llm(ServerKind::Ollama),
+            ..Config::default()
+        },
+    );
+    let p = git_project();
+    let id = e
+        .mgr
+        .delegate(DelegateRequest {
+            reasoning: some("low"),
+            ..req(p.path())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    assert!(!b.efforts.lock().unwrap().is_empty());
+    assert!(b.efforts.lock().unwrap().iter().all(Option::is_none));
+    assert!(b.budgets.lock().unwrap().iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn continue_after_switching_server_follows_the_current_config() {
+    let b = Arc::new(ScriptedBackend::new(vec![tool_turn(
+        "read_file",
+        json!({"path": "src/a.txt"}),
+    )]));
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e
+        .mgr
+        .delegate(DelegateRequest {
+            reasoning: some("low"),
+            ..limited(p.path(), 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+    assert_eq!(b.efforts.lock().unwrap()[0], some("low"));
+    assert_eq!(b.budgets.lock().unwrap()[0], Some(4096));
+
+    let b2 = Arc::new(ScriptedBackend::new(vec![
+        edit_turn("hello", "bye"),
+        tool_turn("finish", json!({"summary": "done"})),
+    ]));
+    let ollama = TaskManager::new(
+        b2.clone(),
+        Config {
+            llm: llm(ServerKind::Ollama),
+            ..Config::default()
+        },
+        e.store.clone(),
+        CodegraphPool::new(None),
+        e._data.path().join("logs"),
+    );
+    ollama.continue_task(cont(&id, Some(5))).await.unwrap();
+    assert_eq!(
+        ollama.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    assert!(!b2.efforts.lock().unwrap().is_empty());
+    assert!(b2.efforts.lock().unwrap().iter().all(Option::is_none));
+    assert!(b2.budgets.lock().unwrap().iter().all(Option::is_none));
+    // The saved level is not filtered, so switching back still has it.
+    let saved = e.store.load_input(&id).unwrap().unwrap();
+    assert_eq!(saved.reasoning_effort, some("low"));
+}
