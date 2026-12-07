@@ -320,6 +320,24 @@ async fn e2e_ollama_override_sends_effort_only() {
 }
 
 #[tokio::test]
+async fn e2e_run_check_reaches_the_model() {
+    let h = start().await;
+    // The project's verify command is also the fallback for the model's quick check.
+    let (report, chats) = delegate_low(&h).await;
+    for b in &chats {
+        let names: Vec<&str> = b["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"run_check"), "{names:?}");
+    }
+    // The scripted model never called it, so the report has no checks line.
+    assert!(!report.contains("checks:"), "{report}");
+}
+
+#[tokio::test]
 async fn e2e_cancel_finished_task() {
     let h = start().await;
     let root = h.project.path().to_string_lossy().into_owned();

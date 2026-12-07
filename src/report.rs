@@ -56,6 +56,10 @@ pub struct RunStats {
     /// Turns whose response said how much of the prompt was cached.
     pub cache_reported_turns: u32,
     pub verify_context: VerifyContext,
+    /// Calls of the model's `run_check` tool, the ones refused at the limit included.
+    pub check_calls: u32,
+    /// Whether the last `run_check` that ran passed; None when none ran.
+    pub last_check_passed: Option<bool>,
 }
 
 /// Compare each touched file's original content with what is on disk now.
@@ -147,6 +151,14 @@ pub fn render(
             format!("verify: `{cmd}` FAILED ({why}){after_limit}\n{}", v.tail)
         }
     });
+    if stats.check_calls > 0 {
+        let last = match stats.last_check_passed {
+            Some(true) => "passed",
+            Some(false) => "failed",
+            None => "not run",
+        };
+        lines.push(format!("checks: {} (last: {last})", stats.check_calls));
+    }
     if let (true, Some(prev)) = (stats.run >= 2, stats.continued_from) {
         lines.push(format!(
             "run: {} (continued; run {} ended {})",
@@ -255,6 +267,45 @@ mod tests {
             tail: String::new(),
             timed_out: false,
         }
+    }
+
+    fn render_with(stats: &RunStats) -> String {
+        render(
+            "t1",
+            TaskStatus::Success,
+            &[],
+            Some(&passed()),
+            Some("cargo test"),
+            stats,
+            "",
+        )
+    }
+
+    #[test]
+    fn report_shows_checks_line() {
+        let mut s = stats();
+        s.check_calls = 3;
+        s.last_check_passed = Some(false);
+        assert!(render_with(&s).contains("checks: 3 (last: failed)"));
+        s.last_check_passed = Some(true);
+        assert!(render_with(&s).contains("checks: 3 (last: passed)"));
+    }
+
+    #[test]
+    fn report_omits_checks_line_when_unused() {
+        assert!(!render_with(&stats()).contains("checks:"));
+    }
+
+    #[test]
+    fn checks_line_comes_after_verify_line() {
+        let mut s = stats();
+        s.check_calls = 1;
+        s.last_check_passed = Some(true);
+        let r = render_with(&s);
+        assert!(
+            r.find("verify:").unwrap() < r.find("checks:").unwrap(),
+            "{r}"
+        );
     }
 
     #[test]

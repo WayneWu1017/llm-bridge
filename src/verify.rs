@@ -11,10 +11,22 @@ pub const VERIFY_TAIL_LINES: usize = 30;
 
 /// Tool parameter first, then `.llm-bridge.toml`; blank means none.
 pub fn resolve_verify(param: Option<&str>, project: &ProjectConfig) -> Option<String> {
-    let non_blank = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
     param
         .and_then(non_blank)
         .or_else(|| project.verify.as_deref().and_then(non_blank))
+}
+
+/// `check` from `.llm-bridge.toml`, else this task's verify command; blank means none.
+pub fn resolve_check(project: &ProjectConfig, verify: Option<&str>) -> Option<String> {
+    project
+        .check
+        .as_deref()
+        .and_then(non_blank)
+        .or_else(|| verify.and_then(non_blank))
+}
+
+fn non_blank(s: &str) -> Option<String> {
+    (!s.trim().is_empty()).then(|| s.trim().to_string())
 }
 
 /// Replace each `${NAME}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`) with `lookup(NAME)`, or ""
@@ -214,6 +226,36 @@ mod tests {
             resolve_verify(None, &project(Some("b"))).as_deref(),
             Some("b")
         );
+    }
+
+    fn project_with_check(check: Option<&str>) -> ProjectConfig {
+        ProjectConfig {
+            check: check.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_check_prefers_check_then_verify() {
+        assert_eq!(
+            resolve_check(&project_with_check(Some("cargo check")), Some("cargo test")).as_deref(),
+            Some("cargo check")
+        );
+        assert_eq!(
+            resolve_check(&project_with_check(None), Some("cargo test")).as_deref(),
+            Some("cargo test")
+        );
+    }
+
+    #[test]
+    fn resolve_check_none_when_nothing_or_blank() {
+        assert_eq!(resolve_check(&project_with_check(None), None), None);
+        assert_eq!(resolve_check(&project_with_check(Some("  ")), None), None);
+        assert_eq!(
+            resolve_check(&project_with_check(Some("  ")), Some("x")).as_deref(),
+            Some("x")
+        );
+        assert_eq!(resolve_check(&project_with_check(None), Some("  ")), None);
     }
 
     #[test]
