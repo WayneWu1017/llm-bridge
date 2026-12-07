@@ -69,7 +69,7 @@ pub fn prompt_connection(
     if edits.server.is_some()
         && matches!(
             kind,
-            ServerKind::Llamacpp | ServerKind::Vllm | ServerKind::Lmstudio
+            ServerKind::Basalt | ServerKind::Llamacpp | ServerKind::Vllm | ServerKind::Lmstudio
         )
     {
         writeln!(out, "注意：{}", kind.caps().note)?;
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn picking_a_type_sets_it_and_defaults_the_address() {
-        let (edits, _, out) = prompt(&cfg(""), "2\n\n", "");
+        let (edits, _, out) = prompt(&cfg(""), "3\n\n", "");
         assert_eq!(edits.server, Some(ServerKind::Ollama));
         assert_eq!(edits.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
         assert!(out.contains("[http://127.0.0.1:11434/v1]"), "{out}");
@@ -523,14 +523,14 @@ mod tests {
 
     #[test]
     fn typed_address_beats_the_type_default() {
-        let (edits, _, _) = prompt(&cfg(""), "2\nhttp://h:1/v1\n", "");
+        let (edits, _, _) = prompt(&cfg(""), "3\nhttp://h:1/v1\n", "");
         assert_eq!(edits.server, Some(ServerKind::Ollama));
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
     }
 
     #[test]
     fn other_needs_an_address() {
-        let (edits, _, out) = prompt(&cfg(""), "6\n\nhttp://h:1/v1\n", "");
+        let (edits, _, out) = prompt(&cfg(""), "7\n\nhttp://h:1/v1\n", "");
         assert_eq!(edits.server, Some(ServerKind::Other));
         assert_eq!(edits.base_url.as_deref(), Some("http://h:1/v1"));
         assert!(out.contains("必須"), "{out}");
@@ -538,23 +538,40 @@ mod tests {
 
     #[test]
     fn bad_menu_answer_asks_again() {
-        let (edits, _, out) = prompt(&cfg(""), "9\nabc\n3\n\n", "");
+        let (edits, _, out) = prompt(&cfg(""), "9\nabc\n4\n\n", "");
         assert_eq!(edits.server, Some(ServerKind::Llamacpp));
         assert!(out.contains("編號"), "{out}");
     }
 
     #[test]
-    fn startup_notes_are_printed_for_three_types() {
-        let (_, _, out) = prompt(&cfg(""), "3\n\n", "");
-        assert!(out.contains("--jinja"), "{out}");
+    fn startup_notes_are_printed_for_four_types() {
         let (_, _, out) = prompt(&cfg(""), "4\n\n", "");
-        assert!(out.contains("0.3.6"), "{out}");
+        assert!(out.contains("--jinja"), "{out}");
         let (_, _, out) = prompt(&cfg(""), "5\n\n", "");
+        assert!(out.contains("0.3.6"), "{out}");
+        let (_, _, out) = prompt(&cfg(""), "6\n\n", "");
         assert!(out.contains("tool calling"), "{out}");
-        for pick in ["1", "2"] {
+        let (_, _, out) = prompt(&cfg(""), "2\n\n", "");
+        assert!(out.contains("basalt_config.json"), "{out}");
+        for pick in ["1", "3"] {
             let (_, _, out) = prompt(&cfg(""), &format!("{pick}\n\n"), "");
             assert!(!out.contains("--jinja"), "{out}");
+            assert!(!out.contains("basalt_config.json"), "{out}");
         }
+    }
+
+    #[test]
+    fn menu_lists_basalt_second() {
+        let (_, _, out) = prompt(&cfg(""), "\n\n", "");
+        assert!(out.contains("2) basalt"), "{out}");
+    }
+
+    #[test]
+    fn choosing_basalt_resets_base_url() {
+        let (edits, _, out) = prompt(&cfg(""), "2\n\n", "");
+        assert_eq!(edits.server, Some(ServerKind::Basalt));
+        assert_eq!(edits.base_url.as_deref(), Some("http://127.0.0.1:8080/v1"));
+        assert!(out.contains("[http://127.0.0.1:8080/v1]"), "{out}");
     }
 
     #[test]
@@ -567,7 +584,7 @@ mod tests {
         };
         let (edits, ended) = prompt_connection(
             &cfg(""),
-            &mut "2
+            &mut "3
 "
             .as_bytes(),
             &mut out,

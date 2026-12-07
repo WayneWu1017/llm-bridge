@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::server_kind::ServerKind;
+use crate::server_kind::{BudgetField, ServerKind};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -33,6 +33,8 @@ pub struct LlmConfig {
     pub send_reasoning_effort: Option<bool>,
     /// Same for `thinking_budget`.
     pub send_thinking_budget: Option<bool>,
+    /// Overrides the server kind's table: allow `delegate_task` to name another model (true) or never (false).
+    pub model_switch: Option<bool>,
 }
 
 impl LlmConfig {
@@ -47,13 +49,38 @@ impl LlmConfig {
             .unwrap_or(self.server.caps().thinking_budget)
     }
 
+    /// Whether a task may name a model other than `model` (the override, else the kind's table).
+    pub fn switches_models(&self) -> bool {
+        self.model_switch.unwrap_or(self.server.caps().model_switch)
+    }
+
     /// One line for `config --show` and `bridge_status`.
     pub fn sends_line(&self) -> String {
         let yes_no = |b: bool| if b { "yes" } else { "no" };
+        let key = self.server.caps().budget_field;
+        let budget = match (self.sends_thinking_budget(), key) {
+            (true, BudgetField::ReasoningBudgetTokens) => {
+                format!("yes ({})", key.key())
+            }
+            (sends, _) => yes_no(sends).to_string(),
+        };
         format!(
-            "sends: reasoning_effort={}, thinking_budget={}",
+            "sends: reasoning_effort={}, thinking_budget={budget}, model switching={}",
             yes_no(self.sends_reasoning_effort()),
-            yes_no(self.sends_thinking_budget())
+            yes_no(self.switches_models())
+        )
+    }
+
+    /// One line for `bridge_status`: can tasks pick the model, and why.
+    pub fn switching_line(&self) -> String {
+        let source = if self.model_switch.is_some() {
+            "config override"
+        } else {
+            "server type table"
+        };
+        format!(
+            "model switching: {} ({source})",
+            if self.switches_models() { "yes" } else { "no" }
         )
     }
 }
@@ -91,6 +118,7 @@ impl Default for LlmConfig {
             server: ServerKind::Strata,
             send_reasoning_effort: None,
             send_thinking_budget: None,
+            model_switch: None,
         }
     }
 }
@@ -219,11 +247,50 @@ mod tests {
         assert!(!llm.sends_thinking_budget());
         assert_eq!(
             llm.sends_line(),
-            "sends: reasoning_effort=no, thinking_budget=no"
+            "sends: reasoning_effort=no, thinking_budget=no, model switching=no"
         );
         assert_eq!(
             LlmConfig::default().sends_line(),
-            "sends: reasoning_effort=yes, thinking_budget=yes"
+            "sends: reasoning_effort=yes, thinking_budget=yes, model switching=no"
+        );
+        let basalt = load_llm("[llm]\nserver = \"basalt\"\n").unwrap();
+        assert_eq!(
+            basalt.sends_line(),
+            "sends: reasoning_effort=yes, thinking_budget=yes (reasoning_budget_tokens), model switching=yes"
+        );
+    }
+
+    #[test]
+    fn model_switch_defaults_from_the_table() {
+        assert!(!LlmConfig::default().switches_models());
+        let basalt = load_llm("[llm]\nserver = \"basalt\"\n").unwrap();
+        assert!(basalt.switches_models());
+        assert_eq!(basalt.model_switch, None);
+    }
+
+    #[test]
+    fn model_switch_override_wins_both_ways() {
+        let off = load_llm("[llm]\nserver = \"basalt\"\nmodel_switch = false\n").unwrap();
+        assert!(!off.switches_models());
+        let on = load_llm("[llm]\nmodel_switch = true\n").unwrap();
+        assert!(on.switches_models());
+    }
+
+    #[test]
+    fn switching_line_names_its_source() {
+        let table = load_llm("[llm]\nserver = \"basalt\"\n").unwrap();
+        assert_eq!(
+            table.switching_line(),
+            "model switching: yes (server type table)"
+        );
+        let over = load_llm("[llm]\nmodel_switch = true\n").unwrap();
+        assert_eq!(
+            over.switching_line(),
+            "model switching: yes (config override)"
+        );
+        assert_eq!(
+            LlmConfig::default().switching_line(),
+            "model switching: no (server type table)"
         );
     }
 

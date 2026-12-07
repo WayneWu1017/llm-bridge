@@ -354,6 +354,7 @@ fn config_never_writes_the_override_keys() {
     for key in [
         "send_reasoning_effort",
         "send_thinking_budget",
+        "model_switch",
         "reasoning_effort",
         "thinking_budget",
     ] {
@@ -442,4 +443,17 @@ fn an_invalid_server_is_not_repaired_by_other_edits() {
         assert!(stderr.contains("llamacpp"), "{stderr}");
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), body);
     }
+}
+
+#[test]
+fn server_flag_accepts_basalt_and_resets_the_address() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--server", "basalt"]);
+    assert!(out.status.success(), "{:?}", text(&out));
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.contains("server = \"basalt\""), "{after}");
+    assert!(after.contains("http://127.0.0.1:8080/v1"), "{after}");
+    let shown = text(&run(&cfg, &["config", "--show"])).0;
+    assert!(shown.contains("server: basalt"), "{shown}");
+    assert!(shown.contains("model switching=yes"), "{shown}");
 }
