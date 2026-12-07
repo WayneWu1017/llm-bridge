@@ -323,7 +323,13 @@ cargo clippy --all-targets -- -D warnings
 
 ### 發版
 
-用 [cargo-dist](https://github.com/axodotdev/cargo-dist)（設定在 `dist-workspace.toml`，workflow 是 `.github/workflows/release.yml`，後者由 `dist generate` 產生，不要手改）。推一個 `v*` tag 就會在 Windows 和 Linux 上建置，並建立 GitHub Release，附上壓縮檔、`llm-bridge-installer.sh`、`llm-bridge-installer.ps1` 和更新程式：
+用 [cargo-dist](https://github.com/axodotdev/cargo-dist)（設定在 `dist-workspace.toml`，workflow 是 `.github/workflows/release.yml`，後者由 `dist generate` 產生，不要手改）。推一個 `v*` tag 就會在 Windows 和 Linux 上建置，並建立 GitHub Release，附上壓縮檔、`llm-bridge-installer.sh`、`llm-bridge-installer.ps1` 和更新程式。
+
+**用按鈕發版（建議）：** PR 都 merge 到 `main`、CI 通過之後，到 GitHub 的 Actions 頁面選「Bump version and tag」，按 Run workflow，選要升哪一段（`patch`、`minor`、`major`）。它會確認 `main` 這個 commit 的 CI 已經通過，算出新版號，更新 `Cargo.toml` 和 `Cargo.lock`，commit 到 `main`，並推上 `v<新版號>` tag；tag 一推上去，上面的 Release workflow 就會自動接手建置與發佈。第一次建議勾「Dry run」，只顯示它會建立哪個版本，不改任何東西。
+
+這個 workflow 需要一個 repository secret `RELEASE_TOKEN`（只設定一次）：到 GitHub 的 Settings > Developer settings > Personal access tokens > Fine-grained tokens 建一個只限這個 repo、Repository permissions 的 **Contents** 設成 **Read and write** 的 token，再到這個 repo 的 Settings > Secrets and variables > Actions 新增名稱 `RELEASE_TOKEN` 的 secret。不能用內建的 `GITHUB_TOKEN`，因為它推的 tag 不會啟動別的 workflow。token 有到期日，到期後要換一個新的。
+
+**手動發版：** 自己改 `Cargo.toml` 的 `version`、跑 `cargo build` 更新 `Cargo.lock`、merge 之後打 tag：
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0

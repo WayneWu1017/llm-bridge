@@ -20,3 +20,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Version script tests
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s scripts

@@ -1,0 +1,88 @@
+# Raise the version, commit it to main and push the tag: the tag starts release.yml
+# (cargo-dist), which builds and publishes the release.
+#
+# Run it by hand: Actions > "Bump version and tag" > Run workflow > pick patch / minor / major.
+# Tick "dry run" first to see which version it would create without changing anything.
+#
+# Needs the repository secret RELEASE_TOKEN: a fine-grained personal access token for this
+# repository with "Contents: Read and write". A tag pushed with the built-in GITHUB_TOKEN does
+# not start other workflows, so release.yml would never run.
+
+name: Bump version and tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise (0.3.0 -> patch 0.3.1, minor 0.4.0, major 1.0.0)
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      dry_run:
+        description: Dry run (show the new version, change nothing)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: bump-version
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: CI must have passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ok=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --json status,conclusion \
+            --jq 'length > 0 and all(.status == "completed" and .conclusion == "success")')
+          if [ "$ok" != "true" ]; then
+            echo "::error::CI has not finished successfully on $GITHUB_SHA; wait for it, or fix main first."
+            exit 1
+          fi
+
+      - name: Compute the new version
+        id: version
+        run: |
+          new=$(python3 scripts/bump_version.py "${{ inputs.bump }}" Cargo.toml Cargo.lock)
+          echo "version=$new" >> "$GITHUB_OUTPUT"
+          echo "tag=v$new" >> "$GITHUB_OUTPUT"
+          echo "### New version: $new (${{ inputs.bump }})" >> "$GITHUB_STEP_SUMMARY"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$new" > /dev/null; then
+            echo "::error::tag v$new already exists"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cargo.lock must match Cargo.toml
+        run: cargo check --locked
+
+      - name: Commit and push the tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          HAS_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::secret RELEASE_TOKEN is not set; see the comment at the top of this workflow."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore: release $TAG"
+          git tag "$TAG"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+          echo "Pushed $TAG; the Release workflow builds it now." >> "$GITHUB_STEP_SUMMARY"
