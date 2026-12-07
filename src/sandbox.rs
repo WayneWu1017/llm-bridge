@@ -100,6 +100,12 @@ impl Sandbox {
         self.relative(abs).eq_ignore_ascii_case(BRIDGE_DIR)
     }
 
+    /// The path joined onto the root and normalized, without touching the filesystem
+    /// (symlinks are not followed). Fails like `resolve` when it leaves the root.
+    pub fn lexical_path(&self, rel: &str) -> Result<PathBuf, SandboxError> {
+        self.lexical(rel)
+    }
+
     /// Join onto the root and resolve `.`/`..` without touching the filesystem.
     fn lexical(&self, rel: &str) -> Result<PathBuf, SandboxError> {
         let p = Path::new(rel);
@@ -176,6 +182,29 @@ mod tests {
             Sandbox::new(dir.path()),
             Err(SandboxError::NotGitRepo)
         ));
+    }
+
+    #[test]
+    fn lexical_path_does_not_follow_symlinks_and_rejects_escape() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        let sb = Sandbox::new(d.path()).unwrap();
+        // Missing paths are fine: nothing is looked up on disk.
+        let p = sb.lexical_path("src/../src/none.rs").unwrap();
+        assert_eq!(sb.relative(&p), "src/none.rs");
+        assert!(matches!(
+            sb.lexical_path("../x"),
+            Err(SandboxError::Escape(_))
+        ));
+        #[cfg(unix)]
+        {
+            std::fs::write(d.path().join("src/real.rs"), "x").unwrap();
+            std::os::unix::fs::symlink(d.path().join("src/real.rs"), d.path().join("src/l.rs"))
+                .unwrap();
+            let p = sb.lexical_path("src/l.rs").unwrap();
+            assert!(p.symlink_metadata().unwrap().file_type().is_symlink());
+        }
     }
 
     #[test]
