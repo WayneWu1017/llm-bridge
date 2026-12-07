@@ -1377,6 +1377,36 @@ mod tests {
         assert!(report.contains("40/40 tool calls"), "{report}");
     }
 
+    /// A delete in run 1 and a continue: revert still goes back to the original file.
+    #[tokio::test]
+    async fn continue_after_delete_keeps_one_baseline() {
+        let e = env(Arc::new(ScriptedBackend::new(vec![
+            tool_turn("delete_file", json!({"path": "src/a.txt"})),
+            tool_turn(
+                "create_file",
+                json!({"path": "src/a.txt", "content": "again
+"}),
+            ),
+            tool_turn("finish", json!({"summary": "done"})),
+        ])));
+        let p = git_project();
+        let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+        assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+        assert!(!p.path().join("src/a.txt").exists());
+        e.mgr.continue_task(cont(&id, Some(5))).await.unwrap();
+        assert_eq!(
+            e.mgr.wait(&id, 5).await.unwrap().status,
+            TaskStatus::Success
+        );
+        let r = e.mgr.revert(&id, false).unwrap();
+        assert_eq!(r.restored, vec!["src/a.txt".to_string()], "{r:?}");
+        assert_eq!(
+            std::fs::read_to_string(p.path().join("src/a.txt")).unwrap(),
+            "hello
+"
+        );
+    }
+
     /// Review focus 6: two continues, then revert goes back to before the first run.
     #[tokio::test]
     async fn revert_after_two_continues_restores_the_original() {

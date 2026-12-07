@@ -18,7 +18,7 @@ use crate::store::{TaskId, TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::grep::grep;
 use crate::tools::read::{list_dir, read_file};
 use crate::tools::truncate_output;
-use crate::tools::write::{create_file, edit_file};
+use crate::tools::write::{create_file, delete_file, edit_file, move_file};
 use crate::verify::{VerifyResult, run_verify_cancellable};
 
 pub const NUDGE: &str = "Use tools to continue, or call finish when done.";
@@ -113,6 +113,21 @@ pub fn local_tool_defs() -> Vec<ToolDef> {
                 "path": {"type": "string"},
                 "content": {"type": "string"}
             }, "required": ["path", "content"]}),
+        ),
+        def(
+            "delete_file",
+            "Delete one file. It can be restored by revert_task. Directories are not supported.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"}
+            }, "required": ["path"]}),
+        ),
+        def(
+            "move_file",
+            "Move or rename one file. 'to' must not exist. Imports and references are not updated: grep for the old path afterwards.",
+            json!({"type": "object", "properties": {
+                "from": {"type": "string"},
+                "to": {"type": "string"}
+            }, "required": ["from", "to"]}),
         ),
         def(
             "finish",
@@ -623,12 +638,18 @@ impl Run {
                 let (p, content) = (arg(&args, "path")?, arg(&args, "content")?);
                 create_file(&self.sb, &self.rec, p, content).map_err(|e| e.to_string())
             })(),
+            "delete_file" => arg(&args, "path")
+                .and_then(|p| delete_file(&self.sb, &self.rec, p).map_err(|e| e.to_string())),
+            "move_file" => (|| {
+                let (from, to) = (arg(&args, "from")?, arg(&args, "to")?);
+                move_file(&self.sb, &self.rec, from, to).map_err(|e| e.to_string())
+            })(),
             other if codegraph::is_codegraph_tool(other) => match &self.codegraph {
                 Some(cg) => cg.call(other, args.clone()).await,
                 None => Err(format!("unknown tool '{other}'")),
             },
             other => Err(format!(
-                "unknown tool '{other}'; available: read_file, list_dir, grep, edit_file, create_file, finish"
+                "unknown tool '{other}'; available: read_file, list_dir, grep, edit_file, create_file, delete_file, move_file, finish"
             )),
         };
         match result {
@@ -687,7 +708,11 @@ fn check_result_text(r: &VerifyResult) -> String {
 fn tool_label(name: &str, raw_args: &str) -> String {
     let path = serde_json::from_str::<serde_json::Value>(raw_args)
         .ok()
-        .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from));
+        .and_then(|v| {
+            ["path", "from"]
+                .iter()
+                .find_map(|k| v.get(*k).and_then(|p| p.as_str()).map(String::from))
+        });
     match path {
         Some(p) => format!("{name} {p}"),
         None => name.to_string(),
@@ -1090,6 +1115,8 @@ mod tests {
         assert_eq!(out.status, TaskStatus::Success);
         let results = tool_results(&b.requests()[1]);
         assert!(results[0].contains("unknown tool"), "{results:?}");
+        assert!(results[0].contains("delete_file"), "{results:?}");
+        assert!(results[0].contains("move_file"), "{results:?}");
     }
 
     #[tokio::test]
@@ -1478,9 +1505,121 @@ mod tests {
                 "grep",
                 "edit_file",
                 "create_file",
+                "delete_file",
+                "move_file",
                 "finish"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn delete_file_through_the_loop() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("delete_file", json!({"path": "src/a.txt"})),
+            tool_turn("finish", json!({"summary": "removed"})),
+        ]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        assert!(!e.proj.path().join("src/a.txt").exists());
+        assert!(
+            out.report.contains("changed: src/a.txt (deleted, -1)"),
+            "{}",
+            out.report
+        );
+        assert_eq!(tool_results(&b.requests()[1]), ["deleted src/a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn move_file_through_the_loop() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("move_file", json!({"from": "src/a.txt", "to": "src/b.txt"})),
+            tool_turn("finish", json!({"summary": "renamed"})),
+        ]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        assert!(
+            out.report.contains("src/a.txt (deleted, -1)"),
+            "{}",
+            out.report
+        );
+        assert!(out.report.contains("src/b.txt (new, +1)"), "{}", out.report);
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/b.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_then_grep_old_path_then_edit() {
+        let e = env();
+        std::fs::write(e.proj.path().join("src/user.txt"), "see src/a.txt\n").unwrap();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("move_file", json!({"from": "src/a.txt", "to": "src/b.txt"})),
+            tool_turn("grep", json!({"pattern": "src/a.txt"})),
+            tool_turn(
+                "edit_file",
+                json!({"path": "src/user.txt", "old_text": "src/a.txt", "new_text": "src/b.txt"}),
+            ),
+            tool_turn("finish", json!({"summary": "renamed and fixed refs"})),
+        ]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        let results = tool_results(&b.requests()[2]);
+        assert!(results[1].contains("src/user.txt"), "{results:?}");
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/user.txt")).unwrap(),
+            "see src/b.txt\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_files_revert_after_the_task() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("delete_file", json!({"path": "src/a.txt"})),
+            tool_turn("finish", json!({"summary": "removed"})),
+        ]);
+        run(&e, &b, None, limits()).await;
+        assert!(!e.proj.path().join("src/a.txt").exists());
+        let r = e.store.revert("t1", false).unwrap();
+        assert_eq!(r.restored, vec!["src/a.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_arguments_for_delete_and_move_are_reported_as_errors() {
+        let e = env();
+        let b = ScriptedBackend::new(vec![
+            tool_turn("delete_file", json!({})),
+            tool_turn("move_file", json!({"from": "a"})),
+            tool_turn("finish", json!({"summary": "done"})),
+        ]);
+        let out = run(&e, &b, None, limits()).await;
+        assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+        let r1 = tool_results(&b.requests()[1]);
+        assert!(
+            r1[0].starts_with("Error:") && r1[0].contains("path"),
+            "{r1:?}"
+        );
+        let r2 = tool_results(&b.requests()[2]);
+        assert!(
+            r2[1].starts_with("Error:") && r2[1].contains("to"),
+            "{r2:?}"
+        );
+    }
+
+    #[test]
+    fn tool_label_uses_from_when_there_is_no_path() {
+        assert_eq!(
+            tool_label("move_file", r#"{"from":"src/a.rs","to":"src/b.rs"}"#),
+            "move_file src/a.rs"
+        );
+        assert_eq!(tool_label("read_file", r#"{"path":"x"}"#), "read_file x");
     }
 
     #[tokio::test]
