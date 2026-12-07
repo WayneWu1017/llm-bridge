@@ -152,12 +152,17 @@ impl Sandbox {
     }
 
     fn contains(&self, p: &Path) -> bool {
-        if cfg!(windows) {
-            let norm = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-            norm(p).starts_with(norm(&self.root))
-        } else {
-            p.starts_with(&self.root)
-        }
+        starts_with_root(p, &self.root)
+    }
+}
+
+/// `p` is `base` or inside it (Windows ignores case).
+pub(crate) fn starts_with_root(p: &Path, base: &Path) -> bool {
+    if cfg!(windows) {
+        let norm = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        norm(p).starts_with(norm(base))
+    } else {
+        p.starts_with(base)
     }
 }
 
