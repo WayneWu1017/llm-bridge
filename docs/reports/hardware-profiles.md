@@ -17,7 +17,7 @@
 | 引擎代號 | 引擎與版本 | 位址 | 依請求換模型 | 備註 |
 | --- | --- | --- | --- | --- |
 | `strata` | Strata 桌面版 | `http://127.0.0.1:47831/v1` | 否（未載入的模型回 404；要在 Strata 介面手動換） | 版本待補 |
-| `basalt-0.7.1` | Basalt v0.7.1（Strata 的分支，Blackwell 專用引擎） | `http://127.0.0.1:8080/v1` | 是（依請求的 `model` 欄位；文件所載，尚未用 llm-bridge 實測） | Windows 上無法把模型停放在 RAM，每次換模型都重新載入 |
+| `basalt-0.7.1` | Basalt v0.7.1（Strata 的分支，Blackwell 專用引擎） | `http://127.0.0.1:8080/v1` | 是（依請求的 `model` 欄位；2026-12-07 已用 llm-bridge 實測） | Windows 上無法把模型停放在 RAM，每次換模型都重新載入：qwen4 → flash-next 約 35 秒，反向約 27 秒 |
 
 ## 模型設定
 
@@ -26,7 +26,7 @@
 | `flash-next-iq3s` | `strata` | `Qwen3.8-Flash-Next IQ3_S` | `iq3_s` | `n_ctx: 262144` | 約 125B |
 | `qwen4-q4kxl` | `strata` | `Qwen4-35B-A3B UD-Q4_K_XL` | `qwen4-35b-a3b-ud-q4_k_xl` | `n_ctx: 262144` | 35B（A3B，每個 token 啟用約 3B） |
 | `qwen4-nvfp4` | `basalt-0.7.1` | `Qwen4-35B-A3B NVFP4`（`Qwen4-35B-A3B-NVFP4.basalt`） | `qwen4` | KV `int8`，`max-context: 262144` | 35B（A3B） |
-| `flash-next-iq2xs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next IQ2_XS`（`Qwen3.8-FN-UD-IQ2_XS.basalt`） | 待定 | 待補 | 待補 |
+| `flash-next-iq2xs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next IQ2_XS`（`Qwen3.8-FN-UD-IQ2_XS.basalt`，79.9 GB） | `flash-next` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
 
 ## 舊報告怎麼讀
 

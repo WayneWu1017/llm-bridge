@@ -4,8 +4,8 @@
 
 [llm]
 # Which kind of server this is: "strata" (default), "basalt", "ollama", "llamacpp", "lmstudio",
-# "vllm" or "other". `llm-bridge config` sets it and the matching base_url. Only Strata has been
-# fully tested (Basalt partly); the other kinds are not sent reasoning_effort / thinking_budget
+# "vllm" or "other". `llm-bridge config` sets it and the matching base_url. Only Strata and Basalt have been
+# tested; the other kinds are not sent reasoning_effort / thinking_budget
 # unless you say so below.
 # server = "strata"
 base_url = "http://127.0.0.1:47831/v1"   # Strata's address; other server types have their own usual one

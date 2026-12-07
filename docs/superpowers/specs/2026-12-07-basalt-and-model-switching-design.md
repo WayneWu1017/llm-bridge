@@ -206,6 +206,17 @@ README「接其他 server」那張表加 `basalt` 一列（含「換模型」一
 7. **其他引擎的換模型**：Ollama、LM Studio、llama.cpp 的 router 模式都有依請求換模型的行為（llama.cpp 的 router 模式 2026-12-06 實測過可用）。逐一測過再把能力表的「換模型」改成「是」。
 8. **llama.cpp 當正式的第二後端。** 2026-12-06 的結論是速度約 Strata 的一半，先不做；Basalt 就緒後如果還需要，再評估。
 
+**實測結果（2026-12-07，Basalt v0.7.1、RTX 5060 Ti，兩個模型都不在 RAM 裡暫存）：**
+
+| 換模型 | 送出到收到 HTTP header | 送出到第一個 token | Basalt 自己記的載入時間 |
+| --- | --- | --- | --- |
+| qwen4 → flash-next（IQ2_XS，約 80 GB） | 10.2 秒 | 35.6 秒 | 35.1 秒（再一次實跑：35.2 秒） |
+| flash-next → qwen4 | 10.3 秒 | 27.2 秒 | 26.6 秒（再一次實跑：28.1 秒） |
+
+- header 在第一個 10 秒的 keep-alive 時就送出，之後每 10 秒一次 keep-alive，遠小於 `request_timeout_secs`（600）。**不需要改行為**，也不需要另設 header 逾時。
+- 換載期間 `/v1/models` 立刻回應（每次 < 0.05 秒），所以 `delegate_task` 換模型時的 5 秒清單逾時不會誤傷。
+- 換模型的時間算在任務的 `elapsed` 內：實跑中第一個 flash-next 任務的 432 秒含這 35 秒。README 已註明。
+
 ## 8. 驗證
 
 單元測試：
@@ -222,11 +233,11 @@ README「接其他 server」那張表加 `basalt` 一列（含「換模型」一
 
 `config` 測試：`--server basalt`、選單、`--show` 與 `bridge_status` 的 `sends:` 行。
 
-**無法自動驗證，要對真實的 Basalt 手動測一次，結果記回能力表與 README：**
+**無法自動驗證，要對真實的 Basalt 手動測一次，結果記回能力表與 README（已於 2026-12-07 完成，結果見 §4.5 的表與下面各項）：**
 1. 兩個模型都列進 `basalt_config.json`，用 bridge 各跑一個小任務，確認 `model` 欄位真的切換了模型。
 2. §4.5 的量測：swap 的 header 與第一個 token 時間，以及 Flash-Next 載入多久。
-3. `/v1/models` 的狀態欄位名稱，據此決定 `bridge_status` 怎麼顯示。
-4. 不能換的引擎（Strata）傳了不同的 `model`，確認得到明確錯誤。
+3. `/v1/models` 的狀態欄位名稱，據此決定 `bridge_status` 怎麼顯示。**結果：** 每個模型的 `id` 就是別名，狀態在 `status.value`，值為 `loaded` / `loading` / `unloaded`。要在 `bridge_status` 顯示每個模型的狀態是另一個變更，本次不做。
+4. 不能換的引擎（Strata）傳了不同的 `model`，確認得到明確錯誤。**結果：** 對執行中的 Strata，`delegate_task` 帶 `model: "qwen4"` 回 `this server (strata) cannot switch models per task; ...`，沒有留下任務狀態；對 Basalt 帶不在清單的名稱則回錯誤並列出 `qwen4, flash-next`。
 
 ## 9. 留給實作者決定
 

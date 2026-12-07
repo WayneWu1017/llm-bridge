@@ -104,7 +104,7 @@ impl ServerKind {
                 budget_field: BudgetField::ReasoningBudgetTokens,
                 // Per its docs the request's `model` picks the model; not yet tried through llm-bridge.
                 model_switch: true,
-                status: "部分實測：reasoning_effort 與 reasoning_budget_tokens 已測；換模型只有文件，待測",
+                status: "實測（2026-12-07）：reasoning_effort、reasoning_budget_tokens 與依任務換模型都已測",
                 note: "要換模型的話，每個模型都要寫進 basalt_config.json；Windows 上每次換模型都會重新載入",
             },
             ServerKind::Ollama => untested(
@@ -199,19 +199,18 @@ mod tests {
     }
 
     #[test]
-    fn only_strata_is_marked_tested() {
+    fn only_strata_and_basalt_are_marked_tested() {
         let tested: Vec<_> = ServerKind::ALL
             .into_iter()
             .filter(|k| k.caps().status.starts_with("實測"))
             .collect();
-        assert_eq!(tested, vec![ServerKind::Strata]);
+        assert_eq!(tested, vec![ServerKind::Strata, ServerKind::Basalt]);
         for k in ServerKind::ALL
             .into_iter()
-            .filter(|k| *k != ServerKind::Strata)
+            .filter(|k| !matches!(k, ServerKind::Strata | ServerKind::Basalt))
         {
             assert!(k.caps().status.contains("待測"), "{k:?}");
         }
-        assert!(ServerKind::Basalt.caps().status.starts_with("部分實測"));
     }
 
     #[test]

@@ -11,3 +11,4 @@
 | 日期 | 比較的模型 | 專案（技術棧） | 通過率 | 摘要 |
 | --- | --- | --- | --- | --- |
 | 2026-12-05 | `Qwen3.8-Flash-Next IQ3_S`（125B）vs `Qwen4-35B-A3B UD-Q4_K_XL` | llm-bridge（Rust）、一個私有 Web 專案（Next.js / React / TypeScript，已去識別化） | 3.8：`12/12`；qwen4：`9/12` | 規格明確的任務 qwen4 一樣可靠，速度快約 `3.5` 倍；邊界條件多的邏輯題 qwen4 較容易失敗。詳見[報告](2026-12-05-model-comparison-real-tasks.md) |
+| 2026-12-07 | `Qwen4-35B-A3B NVFP4` vs `Qwen3.8-Flash-Next IQ2_XS`（同一個 Basalt，用 `delegate_task` 的 `model` 逐任務切換） | llm-bridge（Rust）、一個私有 Web 專案（Next.js / React / TypeScript，已去識別化） | qwen4：`12/12`；flash-next：`11/12` | 兩個模型的簡單任務都過，qwen4 快約 `5`–`8` 倍；flash-next 輸出量大很多，Rust 任務有一次失敗。兩者大小與量化都不同，且引擎不同於上一份，數字不能與上一份相比。詳見[報告](2026-12-07-basalt-model-switching.md) |
