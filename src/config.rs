@@ -65,6 +65,10 @@ pub struct Limits {
     #[serde(alias = "max_tool_rounds")]
     pub max_tool_calls: u32,
     pub max_verify_attempts: u32,
+    /// How many times one task may call `run_check`.
+    pub max_check_calls: u32,
+    /// Timeout of one `run_check` (also capped by the time the task has left).
+    pub check_timeout_secs: u64,
     pub task_timeout_secs: u64,
     pub request_timeout_secs: u64,
 }
@@ -96,6 +100,8 @@ impl Default for Limits {
         Limits {
             max_tool_calls: 40,
             max_verify_attempts: 3,
+            max_check_calls: 6,
+            check_timeout_secs: 300,
             task_timeout_secs: 1800,
             request_timeout_secs: 600,
         }
@@ -118,6 +124,8 @@ impl Config {
 #[serde(default)]
 pub struct ProjectConfig {
     pub verify: Option<String>,
+    /// Quick build / type check behind the model's `run_check` tool; falls back to `verify`.
+    pub check: Option<String>,
     /// Extra environment for the verify command; `${NAME}` expands from llm-bridge's own env.
     pub env: BTreeMap<String, String>,
 }
@@ -295,6 +303,41 @@ thinking_budget = 0\n",
         assert_eq!(c.llm.model, "x");
         assert_eq!(c.llm.base_url, "http://127.0.0.1:47831/v1");
         assert_eq!(c.limits.max_tool_calls, 40);
+    }
+
+    #[test]
+    fn check_and_limits_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(ProjectConfig::load(dir.path()).unwrap().check, None);
+        let c = Config::load_from(&dir.path().join("none.toml")).unwrap();
+        assert_eq!(c.limits.max_check_calls, 6);
+        assert_eq!(c.limits.check_timeout_secs, 300);
+    }
+
+    #[test]
+    fn project_config_reads_check() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".llm-bridge.toml"),
+            "check = \"cargo check\"
+",
+        )
+        .unwrap();
+        let p = ProjectConfig::load(dir.path()).unwrap();
+        assert_eq!(p.check.as_deref(), Some("cargo check"));
+    }
+
+    #[test]
+    fn partial_limits_keep_check_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[limits]
+max_tool_calls = 10
+").unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.limits.max_tool_calls, 10);
+        assert_eq!(c.limits.max_check_calls, 6);
+        assert_eq!(c.limits.check_timeout_secs, 300);
     }
 
     #[test]

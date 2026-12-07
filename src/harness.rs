@@ -883,6 +883,8 @@ mod tests {
         Limits {
             max_tool_calls: 40,
             max_verify_attempts: 3,
+            max_check_calls: 6,
+            check_timeout_secs: 60,
             task_timeout_secs: 60,
             request_timeout_secs: 60,
         }
