@@ -84,6 +84,15 @@ verify = "cargo check && cargo test --quiet"
 
 驗證指令的優先順序：`delegate_task` 的 `verify` 參數 → `.llm-bridge.toml` → 不驗證（報告會標示 unverified）。
 
+**任務中途的快速檢查（選配）。** 地端模型有一個 `run_check` 工具，可以在 `finish` 之前隨時跑一次檢查，馬上看到編譯或型別錯誤，不必等到 `finish`。檢查指令用 `.llm-bridge.toml` 的 `check`，沒設就退回這個任務的 verify 指令，兩者都沒有就不提供這個工具。模型不能自己指定指令。`check` 只該做編譯或型別檢查、不要修改檔案；完整測試放在 `verify`：
+
+```toml
+verify = "cargo check && cargo test --quiet"
+check = "cargo check --message-format short"
+```
+
+`run_check` 不算驗證次數，`finish` 之後仍然照常跑 verify。每個任務最多呼叫 `max_check_calls`（預設 6）次，單次逾時 `check_timeout_secs`（預設 300 秒），兩者都在全域設定的 `[limits]`。每次呼叫算一次工具呼叫。模型用過的話，報告會多一行 `checks: 3 (last: passed)`。
+
 client 啟動得比工具安裝早，導致 verify 拿到舊的 PATH 時，可以在 `.llm-bridge.toml` 加上 `[env]`。這些環境變數只套用到 verify 指令。`${NAME}` 會換成 llm-bridge 自己看到的值，沒有這個變數就換成空字串：
 
 ```toml
@@ -281,7 +290,7 @@ note: parse_percent now returns Result ...
 
 - 唯讀：`read_file`、`list_dir`、`grep`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 和 `.llm-bridge/` 不能碰。
 - 改檔：`edit_file`（精確 search/replace，`old_text` 必須只出現一次；保留 CRLF/LF 換行）、`create_file`。
-- **不能執行任何指令。** 只有 server 依設定執行 verify 指令；逾時會殺掉整個程序樹。
+- **不能執行任何指令。** 只有 server 依設定執行 verify 指令和 `check` 指令（模型的 `run_check` 工具只能觸發後者，不能改指令內容）；逾時會殺掉整個程序樹。
 - 每個任務的工具呼叫輪數、驗證次數、總時間都有上限。不論結果如何，修改都會保留，不自動 commit。
 
 ## codegraph（選配）

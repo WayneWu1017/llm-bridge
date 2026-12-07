@@ -4,6 +4,11 @@
 # Windows runs this with `cmd /C`, Linux with `sh -c`, in the project root.
 verify = "cargo check && cargo test --quiet"
 
+# Optional quick check the local model can run mid-task with its run_check tool
+# (build / type-check only; it must not modify files). Without it, run_check falls
+# back to `verify`. Keep it fast: a full test suite belongs in `verify`.
+# check = "cargo check --message-format short"
+
 # Extra environment for the verify command only. `${NAME}` is replaced with the
 # value llm-bridge itself sees (empty if unset). Useful when the MCP client was
 # started before a tool was installed, so its PATH is stale.
