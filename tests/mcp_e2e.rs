@@ -320,6 +320,32 @@ async fn e2e_ollama_override_sends_effort_only() {
 }
 
 #[tokio::test]
+async fn e2e_basalt_requests_use_reasoning_budget_tokens() {
+    let h = start_with("server = \"basalt\"").await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        assert_eq!(b["reasoning_effort"], "low", "{b}");
+        assert_eq!(b["reasoning_budget_tokens"], 4096, "{b}");
+        assert!(b.get("thinking_budget").is_none(), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_other_with_budget_override_still_sends_thinking_budget() {
+    let h = start_with(
+        "server = \"other\"
+send_reasoning_effort = true
+send_thinking_budget = true",
+    )
+    .await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        assert_eq!(b["thinking_budget"], 4096, "{b}");
+        assert!(b.get("reasoning_budget_tokens").is_none(), "{b}");
+    }
+}
+
+#[tokio::test]
 async fn e2e_run_check_reaches_the_model() {
     let h = start().await;
     // The project's verify command is also the fallback for the model's quick check.

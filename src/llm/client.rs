@@ -15,6 +15,8 @@ pub struct LlmClient {
     base_url: String,
     model: String,
     api_key: String,
+    /// The JSON key the per-turn thinking cap goes under (depends on the server kind).
+    budget_key: &'static str,
     /// Longest wait for the next bytes (headers or stream data) before giving up.
     idle_timeout: Duration,
 }
@@ -85,6 +87,7 @@ impl LlmClient {
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             model: cfg.model.clone(),
             api_key: cfg.api_key.clone(),
+            budget_key: cfg.server.caps().budget_field.key(),
             idle_timeout,
         }
     }
@@ -120,7 +123,7 @@ impl LlmClient {
             body["reasoning_effort"] = effort.into();
         }
         if let Some(budget) = req.thinking_budget {
-            body["thinking_budget"] = budget.into();
+            body[self.budget_key] = budget.into();
         }
         let http = self.auth(
             self.http
