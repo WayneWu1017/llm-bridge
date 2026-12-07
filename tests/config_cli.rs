@@ -370,6 +370,14 @@ fn usage_text_lists_the_current_question_order() {
         stderr.contains("server 類型、base_url、api key、model"),
         "{stderr}"
     );
+    assert!(stderr.contains("--server <strata|basalt|"), "{stderr}");
+}
+
+#[test]
+fn help_lists_basalt_as_a_server_type() {
+    let (_d, cfg) = tmp();
+    let help = text(&run(&cfg, &["config", "--help"])).0;
+    assert!(help.contains("basalt"), "{help}");
 }
 
 #[test]

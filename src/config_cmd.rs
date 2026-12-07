@@ -364,7 +364,7 @@ fn hidden_prompt(question: &str) -> std::io::Result<String> {
 const USAGE: &str = "llm-bridge config: 沒有給任何值，而且這裡不是終端機，沒辦法問問題。
 用法：
   llm-bridge config                      在終端機裡依序問 server 類型、base_url、api key、model
-  llm-bridge config --server <strata|ollama|llamacpp|lmstudio|vllm|other> --base-url <URL> --model <NAME> --api-key <KEY>
+  llm-bridge config --server <strata|basalt|ollama|llamacpp|lmstudio|vllm|other> --base-url <URL> --model <NAME> --api-key <KEY>
                                          直接寫入給的值（可以只給其中幾個）
   llm-bridge config --show               顯示目前生效的設定";
 

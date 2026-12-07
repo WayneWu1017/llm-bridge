@@ -126,7 +126,7 @@ send_thinking_budget = true
 model_switch = true            # 允許 delegate_task 指定別的模型；不設就照上表
 ```
 
-前兩個鍵只決定「送不送」（送哪個鍵由類型決定）；`model_switch` 決定能不能依任務換模型。送什麼值仍由 `reasoning_effort`、`thinking_budget` 和任務的 `reasoning` 決定，而 `reasoning_effort = ""`、`thinking_budget = 0` 照舊表示不送。雲端 agent 在 `delegate_task` 傳的 `reasoning` 在不送的 server 上會被忽略；報告裡的 `local model: reasoning default` 就代表這次沒有送這個欄位。`bridge_status` 和 `llm-bridge config --show` 的 `sends:` 那行會顯示目前實際會送哪些欄位。
+前兩個鍵只決定「送不送」（送哪個鍵由類型決定）；`model_switch` 決定能不能依任務換模型。送什麼值仍由 `reasoning_effort`、`thinking_budget` 和任務的 `reasoning` 決定，而 `reasoning_effort = ""`、`thinking_budget = 0` 照舊表示不送。雲端 agent 在 `delegate_task` 傳的 `reasoning` 在不送的 server 上會被忽略；報告裡 `local model:` 那行的 `reasoning default`（例如 `local model: iq3_s (ollama), reasoning default, ...`）就代表這次沒有送這個欄位。`bridge_status` 和 `llm-bridge config --show` 的 `sends:` 那行會顯示目前實際會送哪些欄位。
 
 測過任何一種（不管能不能用），歡迎回報結果，表格會跟著更新。
 

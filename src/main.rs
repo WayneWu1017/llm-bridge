@@ -53,7 +53,7 @@ enum Command {
     },
     /// Set this computer's server type, address, model and API key (asks when run in a terminal).
     Config {
-        /// Server type: strata, ollama, llamacpp, lmstudio, vllm or other. Changing it resets
+        /// Server type: strata, basalt, ollama, llamacpp, lmstudio, vllm or other. Changing it resets
         /// the address to that type's usual one unless --base-url is given.
         #[arg(long)]
         server: Option<String>,

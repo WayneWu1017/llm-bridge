@@ -188,3 +188,22 @@ async fn continue_refuses_when_the_engine_can_no_longer_switch() {
     assert_eq!(after.status, before.status);
     assert!(b2.requests().is_empty());
 }
+
+#[tokio::test]
+async fn continue_refuses_when_the_saved_model_is_no_longer_listed() {
+    let (e, id, _p) = gave_up_on_qwen4().await;
+    let before = e.store.load(&id).unwrap().unwrap();
+    let b2 = backend(vec![], &["iq3_s"]);
+    let again = TaskManager::new(
+        b2.clone(),
+        basalt("iq3_s"),
+        e.store.clone(),
+        CodegraphPool::new(None),
+        e._data.path().join("logs"),
+    );
+    let err = again.continue_task(cont(&id, Some(5))).await.unwrap_err();
+    assert!(err.contains("qwen4") && err.contains("iq3_s"), "{err}");
+    let after = e.store.load(&id).unwrap().unwrap();
+    assert_eq!((after.runs, after.status), (before.runs, before.status));
+    assert!(b2.requests().is_empty());
+}

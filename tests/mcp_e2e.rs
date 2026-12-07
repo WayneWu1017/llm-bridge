@@ -335,6 +335,29 @@ async fn e2e_strata_requests_keep_reasoning_fields() {
 }
 
 #[tokio::test]
+async fn e2e_strata_request_body_has_exactly_the_old_keys() {
+    let h = start().await;
+    let (_, chats) = delegate_low(&h).await;
+    for b in chats {
+        let mut keys: Vec<&str> = b.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "messages",
+                "model",
+                "reasoning_effort",
+                "stream",
+                "stream_options",
+                "thinking_budget",
+                "tools"
+            ],
+            "{b}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn e2e_ollama_requests_carry_no_reasoning_fields() {
     let h = start_with("server = \"ollama\"").await;
     let (report, chats) = delegate_low(&h).await;
