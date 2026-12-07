@@ -250,6 +250,7 @@ async fn e2e_delegate_accepts_new_params() {
     assert!(report.contains("status: success"), "{report}");
     assert!(report.contains("/5 tool calls"), "{report}");
     assert!(report.contains("reasoning low"), "{report}");
+    assert!(report.contains("local model: iq3_s (strata)"), "{report}");
     let bodies = h._mock.received_requests().await.unwrap();
     let chats: Vec<serde_json::Value> = bodies
         .iter()
@@ -293,6 +294,7 @@ async fn e2e_strata_requests_keep_reasoning_fields() {
     let h = start().await;
     let (_, chats) = delegate_low(&h).await;
     for b in chats {
+        assert_eq!(b["model"], "iq3_s", "{b}");
         assert_eq!(b["reasoning_effort"], "low", "{b}");
         assert_eq!(b["thinking_budget"], 4096, "{b}");
     }

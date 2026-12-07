@@ -22,6 +22,10 @@ pub struct TaskInput {
     pub check: Option<String>,
     /// Dependency sources the model may read through `dep:` paths; empty = none.
     pub deps: Arc<DepRoots>,
+    /// The model every request of this run names.
+    pub model: String,
+    /// The server kind (`ServerKind::as_str`), shown in the report.
+    pub server: &'static str,
     /// Sent as `reasoning_effort` with every model request.
     pub reasoning_effort: Option<String>,
     /// Sent as `thinking_budget` with every model request (only with low/medium effort).

@@ -87,6 +87,8 @@ impl Serialize for ToolDef {
 /// One chat completion request.
 #[derive(Debug, Clone, Copy)]
 pub struct ChatRequest<'a> {
+    /// The `model` the request names.
+    pub model: &'a str,
     pub messages: &'a [ChatMessage],
     pub tools: &'a [ToolDef],
     /// Sent as `reasoning_effort` when set.

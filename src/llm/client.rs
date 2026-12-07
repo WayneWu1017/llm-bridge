@@ -13,7 +13,6 @@ use super::types::*;
 pub struct LlmClient {
     http: reqwest::Client,
     base_url: String,
-    model: String,
     api_key: String,
     /// The JSON key the per-turn thinking cap goes under (depends on the server kind).
     budget_key: &'static str,
@@ -85,7 +84,6 @@ impl LlmClient {
         LlmClient {
             http,
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
-            model: cfg.model.clone(),
             api_key: cfg.api_key.clone(),
             budget_key: cfg.server.caps().budget_field.key(),
             idle_timeout,
@@ -110,7 +108,7 @@ impl LlmClient {
         progress: ProgressFn<'_>,
     ) -> Result<ChatOutcome, LlmError> {
         let mut body = serde_json::json!({
-            "model": self.model,
+            "model": req.model,
             "messages": req.messages,
             "stream": true,
             "stream_options": {"include_usage": true},

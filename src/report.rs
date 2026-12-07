@@ -53,6 +53,9 @@ pub struct RunStats {
     pub reasoning_tokens: Option<u64>,
     /// The level sent to the model; None = nothing sent (server default).
     pub reasoning_effort: Option<String>,
+    /// The model the requests named, and the kind of server that ran it.
+    pub model: String,
+    pub server: &'static str,
     /// 0 or 1 for a task's first run; 2, 3, ... for runs started by `continue_task`.
     pub run: u32,
     /// How the previous run ended, for a continued run.
@@ -222,7 +225,9 @@ pub fn render(
         String::new()
     };
     lines.push(format!(
-        "local model: reasoning {}, peak context {} tokens, output {} tokens{reasoning}{cache}",
+        "local model: {} ({}), reasoning {}, peak context {} tokens, output {} tokens{reasoning}{cache}",
+        stats.model,
+        stats.server,
         stats.reasoning_effort.as_deref().unwrap_or("default"),
         format_tokens(stats.peak_context),
         format_tokens(stats.completion_tokens),
@@ -284,6 +289,8 @@ mod tests {
             completion_tokens: 3_100,
             reasoning_tokens: Some(2_000),
             reasoning_effort: Some("low".into()),
+            model: "iq3_s".into(),
+            server: "strata",
             ..RunStats::default()
         }
     }
@@ -471,7 +478,7 @@ b
         );
         assert_eq!(
             lines[5],
-            "local model: reasoning low, peak context 41.2k tokens, output 3.1k tokens (reasoning 2.0k)"
+            "local model: iq3_s (strata), reasoning low, peak context 41.2k tokens, output 3.1k tokens (reasoning 2.0k)"
         );
         assert_eq!(lines[6], "note: Added retry.");
     }
@@ -489,6 +496,8 @@ b
             completion_tokens: 40_600,
             reasoning_tokens: Some(31_200),
             reasoning_effort: Some("medium".into()),
+            model: "iq3_s".into(),
+            server: "strata",
             ..RunStats::default()
         };
         let out = render("t1", TaskStatus::GaveUp, &[], None, None, &s, "");
@@ -497,9 +506,25 @@ b
             "{out}"
         );
         assert!(out.contains(
-            "local model: reasoning medium, peak context 46.3k tokens, output 40.6k tokens (reasoning 31.2k)"
+            "local model: iq3_s (strata), reasoning medium, peak context 46.3k tokens, output 40.6k tokens (reasoning 31.2k)"
         ));
         assert!(!out.contains("rounds:"));
+    }
+
+    #[test]
+    fn render_names_the_model_and_server() {
+        let s = RunStats {
+            model: "qwen4".into(),
+            server: "basalt",
+            reasoning_effort: None,
+            ..stats()
+        };
+        let out = render("t1", TaskStatus::Success, &[], None, None, &s, "");
+        let line = out.lines().find(|l| l.starts_with("local model:")).unwrap();
+        assert!(
+            line.starts_with("local model: qwen4 (basalt), reasoning default, "),
+            "{line}"
+        );
     }
 
     #[test]

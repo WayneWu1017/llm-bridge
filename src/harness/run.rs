@@ -74,6 +74,8 @@ pub async fn run_task(
             max_tool_calls: input.max_tool_calls,
             max_verify_attempts: limits.max_verify_attempts,
             reasoning_effort: input.reasoning_effort.clone(),
+            model: input.model.clone(),
+            server: input.server,
             ..RunStats::default()
         },
         last_verify: None,
@@ -244,6 +246,7 @@ impl Run {
                 p.turn_output_tokens = 0;
             });
             let request = ChatRequest {
+                model: &input.model,
                 messages: &messages,
                 tools: &tools,
                 reasoning_effort: input.reasoning_effort.as_deref(),

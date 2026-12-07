@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::SavedInput;
 
 fn fields(llm: &LlmConfig, requested: Option<&str>) -> (Option<String>, Option<u32>) {
     request_fields(llm, requested)
@@ -165,4 +166,72 @@ async fn continue_after_switching_server_follows_the_current_config() {
     // The saved level is not filtered, so switching back still has it.
     let saved = e.store.load_input(&id).unwrap().unwrap();
     assert_eq!(saved.reasoning_effort, some("low"));
+}
+
+#[tokio::test]
+async fn delegate_names_the_configured_model_on_every_request() {
+    let b = Arc::new(ScriptedBackend::new(edit_and_finish()));
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    let configured = LlmConfig::default().model;
+    assert!(!b.models_used.lock().unwrap().is_empty());
+    assert!(
+        b.models_used
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| *m == configured)
+    );
+    let saved = e.store.load_input(&id).unwrap().unwrap();
+    assert_eq!(saved.model, Some(configured));
+}
+
+#[tokio::test]
+async fn continue_without_a_saved_model_uses_the_config_model() {
+    let b = Arc::new(ScriptedBackend::new(vec![tool_turn(
+        "read_file",
+        json!({"path": "src/a.txt"}),
+    )]));
+    let e = env(b);
+    let p = git_project();
+    let id = e.mgr.delegate(limited(p.path(), 1)).await.unwrap();
+    assert_eq!(e.mgr.wait(&id, 5).await.unwrap().status, TaskStatus::GaveUp);
+    // An input.json written before `model` existed.
+    let old = SavedInput {
+        model: None,
+        ..e.store.load_input(&id).unwrap().unwrap()
+    };
+    e.store.save_input(&id, &old).unwrap();
+
+    let b2 = Arc::new(ScriptedBackend::new(vec![
+        edit_turn("hello", "bye"),
+        tool_turn("finish", json!({"summary": "done"})),
+    ]));
+    let again = TaskManager::new(
+        b2.clone(),
+        Config::default(),
+        e.store.clone(),
+        CodegraphPool::new(None),
+        e._data.path().join("logs"),
+    );
+    again.continue_task(cont(&id, Some(5))).await.unwrap();
+    assert_eq!(
+        again.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    let configured = LlmConfig::default().model;
+    assert!(
+        b2.models_used
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| *m == configured)
+    );
+    let saved = e.store.load_input(&id).unwrap().unwrap();
+    assert_eq!(saved.model, Some(configured));
 }

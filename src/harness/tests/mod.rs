@@ -48,6 +48,8 @@ fn input(e: &Env, verify: Option<&str>) -> TaskInput {
         deps: Default::default(),
         reasoning_effort: None,
         thinking_budget: None,
+        model: "iq3_s".into(),
+        server: "strata",
         max_tool_calls: 40,
         timeout_secs: 60,
         resume: None,

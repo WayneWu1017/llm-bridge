@@ -69,6 +69,7 @@ impl TaskManager {
             req.reasoning.as_deref(),
             &self.inner.config.llm.reasoning_effort,
         );
+        let model = self.inner.config.llm.model.clone();
         self.inner
             .store
             .save_input(
@@ -78,6 +79,7 @@ impl TaskManager {
                     files: req.files.clone(),
                     verify: verify.clone(),
                     reasoning_effort: reasoning_effort.clone(),
+                    model: Some(model.clone()),
                     max_tool_calls,
                     timeout_secs,
                 },
@@ -94,6 +96,8 @@ impl TaskManager {
             deps: Arc::new(DepRoots::discover(&root)),
             verify,
             verify_env: resolve_env(&project),
+            model,
+            server: self.inner.config.llm.server.as_str(),
             thinking_budget: send_budget,
             reasoning_effort: send_effort,
             max_tool_calls,
@@ -145,7 +149,12 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             Some(saved.timeout_secs),
             limits,
         );
+        let model = saved
+            .model
+            .clone()
+            .unwrap_or_else(|| self.inner.config.llm.model.clone());
         let saved = SavedInput {
+            model: Some(model.clone()),
             max_tool_calls,
             timeout_secs,
             ..saved
@@ -191,6 +200,8 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             deps: Arc::new(DepRoots::discover(&root)),
             verify: saved.verify,
             verify_env: resolve_env(&project),
+            model,
+            server: self.inner.config.llm.server.as_str(),
             thinking_budget: send_budget,
             reasoning_effort: send_effort,
             max_tool_calls,

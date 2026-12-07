@@ -361,11 +361,19 @@ fn input_roundtrip() {
         files: vec!["a".into()],
         verify: Some("make".into()),
         reasoning_effort: Some("low".into()),
+        model: Some("qwen4".into()),
         max_tool_calls: 15,
         timeout_secs: 600,
     };
     store.save_input("i1", &input).unwrap();
     assert_eq!(store.load_input("i1").unwrap(), Some(input));
+}
+
+#[test]
+fn saved_input_without_model_still_loads() {
+    let json = r#"{"task":"t","files":[],"verify":null,"reasoning_effort":"low","max_tool_calls":5,"timeout_secs":60}"#;
+    let input: SavedInput = serde_json::from_str(json).unwrap();
+    assert_eq!(input.model, None);
 }
 
 #[test]

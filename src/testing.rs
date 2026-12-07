@@ -106,6 +106,8 @@ pub struct ScriptedBackend {
     pub tool_names: Mutex<Vec<Vec<String>>>,
     /// Every request's `thinking_budget`, in call order.
     pub budgets: Mutex<Vec<Option<u32>>>,
+    /// Every request's `model`, in call order.
+    pub models_used: Mutex<Vec<String>>,
     /// Sleep before answering each call.
     pub delay: Duration,
     active: AtomicUsize,
@@ -148,6 +150,7 @@ impl ChatBackend for ScriptedBackend {
                 .unwrap()
                 .push(req.reasoning_effort.map(String::from));
             self.budgets.lock().unwrap().push(req.thinking_budget);
+            self.models_used.lock().unwrap().push(req.model.to_string());
             self.tool_names
                 .lock()
                 .unwrap()
