@@ -290,6 +290,7 @@ note: parse_percent now returns Result ...
 ## 地端模型能做的事
 
 - 唯讀：`read_file`、`list_dir`、`grep`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 和 `.llm-bridge/` 不能碰。
+- 唯讀查看相依套件原始碼：這三個工具也接受 `dep:<套件>/<路徑>`（例如 `dep:windows-sys/src/lib.rs`），讓模型確認套件實際的 API，不用猜 module path。`list_dir` 的 `dep:` 會列出可用的套件；同一套件有多個版本時要寫 `dep:套件@版本`。範圍只有專案 `Cargo.lock` 列出、而且本機 `$CARGO_HOME/registry/src`（沒設就是 `~/.cargo`）裡已經有的 Rust registry 套件：git 與 path 依賴不列，沒 build 過的套件找不到，也不會下載。`dep:` 的搜尋不套用 `.gitignore`，`grep` 超過 10 秒會中止並提示縮小範圍。寫入類工具碰到 `dep:` 一律拒絕。
 - 改檔：`edit_file`（精確 search/replace，`old_text` 必須只出現一次；保留 CRLF/LF 換行）、`create_file`、`delete_file`（刪一個檔案）、`move_file`（搬移或改名一個檔案，目的地不能已存在，不會更新 import 或引用）。刪除與搬移只處理單一檔案，不處理目錄與符號連結，都能被 `revert_task` 還原。
 - **不能執行任何指令。** 只有 server 依設定執行 verify 指令和 `check` 指令（模型的 `run_check` 工具只能觸發後者，不能改指令內容）；逾時會殺掉整個程序樹。
 - 每個任務的工具呼叫輪數、驗證次數、總時間都有上限。不論結果如何，修改都會保留，不自動 commit。
