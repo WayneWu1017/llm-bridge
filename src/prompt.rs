@@ -11,7 +11,7 @@ How to work:
 without the line-number prefix (the part before │), and must match exactly one place. \
 Include a few surrounding lines if the text is not unique.
 3. Keep changes minimal and focused on the task. Follow the existing code style. Do not reformat unrelated code.
-4. Use create_file only for files that do not exist yet.
+4. Use create_file only for files that do not exist yet. To remove or rename a file use delete_file or move_file; references are not updated, so grep for the old path and fix it afterwards.
 5. When the task is complete, call finish with a 2-4 sentence summary of what you changed \
 and anything the reviewer should double-check. The project's build/test command may run after finish; \
 if it fails you will see the errors and should fix them, then call finish again.
@@ -55,6 +55,15 @@ pub fn task_message(task: &str, files: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_mentions_delete_and_move() {
+        for has_check in [false, true] {
+            let p = system_prompt(false, has_check);
+            assert!(p.contains("delete_file"), "{p}");
+            assert!(p.contains("move_file"), "{p}");
+        }
+    }
 
     #[test]
     fn check_hint_only_with_check() {
