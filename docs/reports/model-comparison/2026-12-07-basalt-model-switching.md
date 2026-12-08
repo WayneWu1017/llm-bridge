@@ -133,4 +133,4 @@ Basalt 的回應沒有 reasoning tokens 的分項，所以這份報告沒有「�
 
 ## 6. 補測
 
-這份報告的結果同時變動了引擎、量化與 llm-bridge 版本，後來另外補測拆開這幾個因素：用新版 llm-bridge 在 Strata 上重跑 12-05 的兩個模型，以及 Basalt 上的 `Qwen3.8-Flash-Next UD-IQ3_XXS`。結果見 [2026-12-08 的報告](2026-12-08-isolating-version-engine-quant.md)。重點：新版 llm-bridge 本身就讓 qwen4 在 Strata 上從 `9/12` 進步到 `12/12`，所以這份裡 qwen4 全過不能歸給 Basalt 或 `NVFP4`；flash-next 在 Basalt 上，無論 `IQ2_XS` 或 `IQ3_XXS` 都比 Strata 上的 `IQ3_S` 囉嗦，量化與引擎仍分不開。
+這份報告的結果同時變動了引擎、量化與 llm-bridge 版本，後來另外補測拆開這幾個因素：用新版 llm-bridge 在 Strata 上重跑 12-05 的兩個模型，Basalt 上的 `Qwen3.8-Flash-Next UD-IQ3_XXS`，以及把 Strata 那份 `GSQ-RCO IQ3_S` 轉成 `.basalt` 放到 Basalt 上。結果見 [2026-12-08 的報告](2026-12-08-isolating-version-engine-quant.md)。重點：新版 llm-bridge 本身就讓 qwen4 在 Strata 上從 `9/12` 進步到 `12/12`，所以這份裡 qwen4 全過不能歸給 Basalt 或 `NVFP4`；flash-next 在 Basalt 上，無論 `IQ2_XS`、`IQ3_XXS` 或 Strata 的同一份權重，都比 Strata 上囉嗦，所以差別不在量化配方，而在引擎或其設定。

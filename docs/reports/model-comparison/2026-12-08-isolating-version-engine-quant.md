@@ -1,30 +1,32 @@
-# 模型比較｜分開 llm-bridge 版本、引擎與量化：Strata 重跑與 Basalt 上的 Flash-Next IQ3_XXS（受控測試）
+# 模型比較｜分開 llm-bridge 版本、引擎與量化：Strata 重跑與 Basalt 上的 Flash-Next IQ3_XXS、GSQ-RCO IQ3_S（受控測試）
 
 > 返回 [模型比較總覽](README.md) ｜ [報告總覽](../README.md) ｜ [機台規格對照表](../hardware-profiles.md)
 
 這份報告不是現場協作實測（那類見 [現場實測報告](../field/README.md)），而是受控的 A/B 比較：同一批任務、同一套設定，只換 llm-bridge 版本、引擎或量化。兩者的資料不能直接合併計算，所以這份不併入現場實測總覽的累計數字。
 
-[2026-12-07 的 Basalt 報告](2026-12-07-basalt-model-switching.md)與 [2026-12-05 的 Strata 報告](2026-12-05-model-comparison-real-tasks.md)相比，同時變了三件事：引擎（Strata → Basalt）、量化（例如 `GSQ-RCO-IQ3_S` → `UD-IQ2_XS`）、llm-bridge 版本（之後新增了 `run_check`、`delete_file`／`move_file`、`dep:` 唯讀路徑等工具）。所以 Basalt 那份裡 qwen4 全過、flash-next 變慢，原因無法歸給任何一個。這份補了兩組新測試，把這三件事拆開一部分：
+[2026-12-07 的 Basalt 報告](2026-12-07-basalt-model-switching.md)與 [2026-12-05 的 Strata 報告](2026-12-05-model-comparison-real-tasks.md)相比，同時變了三件事：引擎（Strata → Basalt）、量化（例如 `GSQ-RCO-IQ3_S` → `UD-IQ2_XS`）、llm-bridge 版本（之後新增了 `run_check`、`delete_file`／`move_file`、`dep:` 唯讀路徑等工具）。所以 Basalt 那份裡 qwen4 全過、flash-next 變慢，原因無法歸給任何一個。這份補了三組新測試，把這三件事拆開一部分：
 
 1. **新版 llm-bridge 在 Strata 上重跑 12-05 的兩個模型**（模型檔、量化、引擎、設定都與 12-05 相同，只有 llm-bridge 版本不同）。
 2. **Basalt 上的 Flash-Next `UD-IQ3_XXS`**（比 12-07 的 `UD-IQ2_XS` 更大、更接近 Strata 的 `IQ3_S`），其餘設定與 12-07 完全相同。
+3. **Strata 用的同一份 `GSQ-RCO-IQ3_S` 權重放到 Basalt 上**：用 Basalt 的轉換器把 Strata 的 GGUF 轉成 `.basalt`，`--verify` 逐張量比對 `1224` 個張量，`0` 個不同。這組讓「量化配方」不再是變數，剩下的差別是引擎（與引擎的設定）。
 
 - **測試日期**：`2026-12-07`～`2026-12-08`
 - **llm-bridge 版本**：`0.3.0`（PR #29 的最終內容，與合併後的 `main` 相同，release 建置）
 - **推論機**：`win-5060ti`（單 GPU，一次處理一個請求）
 - **引擎**：`strata`（兩個模型都是使用者在桌面程式手動換載）、`basalt-0.7.1`
 - **雲端環境**：無。委派由腳本直接透過 MCP（stdio）呼叫 `delegate_task`，沒有雲端 agent 參與，所以這裡量不到雲端消耗，只量地端表現。
-- **這份新測的三組（各 `12` 次）**：
+- **這份新測的四組（各 `12` 次）**：
 
 | 簡稱 | 模型代號 | 引擎 | 引擎上的名稱 | 名稱 | 參數量 |
 | --- | --- | --- | --- | --- | --- |
 | qwen4（Strata） | `qwen4-q4kxl` | `strata` | `qwen4-35b-a3b-ud-q4_k_xl` | `Qwen4-35B-A3B UD-Q4_K_XL` | 35B（A3B，每個 token 啟用約 3B） |
 | flash-next（Strata） | `flash-next-iq3s` | `strata` | `iq3_s` | `Qwen3.8-Flash-Next IQ3_S`（`GSQ-RCO-IQ3_S`，約 83.6 GB） | 約 125B |
 | flash-next（Basalt） | `flash-next-iq3xxs` | `basalt-0.7.1` | `flash-next-xxs` | `Qwen3.8-Flash-Next UD-IQ3_XXS`（`Qwen3.8-FN-UD-IQ3_XXS.basalt`，87.6 GB） | 約 125B |
+| flash-next（Basalt，Strata 的權重） | `flash-next-gsq` | `basalt-0.7.1` | `flash-next-gsq` | `Qwen3.8-Flash-Next GSQ-RCO IQ3_S`（`Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt`，87.6 GB，由 Strata 用的 GGUF 轉出） | 約 125B |
 
 - **並排用的既有資料（不是這份新測的，數字取自原報告）**：`qwen4-nvfp4`、`flash-next-iq2xs`（[12-07](2026-12-07-basalt-model-switching.md)，Basalt），以及 12-05 用舊版 llm-bridge 在 Strata 上的 `qwen4-q4kxl`、`flash-next-iq3s`（[12-05](2026-12-05-model-comparison-real-tasks.md)）。
 
-Flash-Next 這幾個檔案大小接近（Basalt `IQ2_XS` 79.9 GB、Strata `IQ3_S` 約 83.6 GB、Basalt `IQ3_XXS` 87.6 GB），但量化配方不同：Strata 的是 `GSQ-RCO`，Basalt 的是 Unsloth 的動態量化（`UD-`）。名稱裡的位元數不能直接當成品質的差距。
+Flash-Next 這幾個檔案大小接近（Basalt `IQ2_XS` 79.9 GB、Strata `IQ3_S` 約 83.6 GB、Basalt `IQ3_XXS` 87.6 GB），但量化配方不同：Strata 的是 `GSQ-RCO`（ISTA DASLab 的 GGUF），Basalt 官方的是 Unsloth 的動態量化（`UD-`）。名稱裡的位元數不能直接當成品質的差距。第四組（`GSQ-RCO IQ3_S` 轉成 `.basalt`）用的就是 Strata 那一份權重。
 
 ## 1. 測試方法
 
@@ -35,9 +37,10 @@ Flash-Next 這幾個檔案大小接近（Basalt `IQ2_XS` 79.9 GB、Strata `IQ3_S
 ### 怎麼跑
 
 - `delegate_task`，`reasoning: low`，`max_tool_calls` 依任務大小設 `30` 或 `40`，`thinking_budget` 使用預設值（`4096`；Strata 以 `thinking_budget` 送出，Basalt 以 `reasoning_budget_tokens` 送出）。
-- 每個任務每個模型跑 `2` 次，每次用全新的專案副本，依序執行（不並行）。三組各 `12` 次，共 `36` 次。
-- 結果以 llm-bridge 的報告為準，並由腳本**獨立再跑一次驗證指令**，同時檢查測試檔有沒有被改動。兩者在 `36` 次裡都一致，沒有測試檔被改動。
-- **換模型的方式**：Strata 上由使用者在桌面程式手動換載（先載 qwen4 跑完 12 次，再載 flash-next 跑 12 次），llm-bridge 的設定 `server = "strata"`、`model` 填引擎上的名稱；Basalt 上用 `delegate_task` 的 `model` 參數帶 `flash-next-xxs`，測前用 `POST /v1/load` 先載入（載入 `39` 秒，不計入任何任務的耗時）。
+- 每個任務每個模型跑 `2` 次，每次用全新的專案副本，依序執行（不並行）。四組各 `12` 次，共 `48` 次。
+- 結果以 llm-bridge 的報告為準，並由腳本**獨立再跑一次驗證指令**，同時檢查測試檔有沒有被改動。兩者在 `48` 次裡都一致，沒有測試檔被改動。
+- **換模型的方式**：Strata 上由使用者在桌面程式手動換載（先載 qwen4 跑完 12 次，再載 flash-next 跑 12 次），llm-bridge 的設定 `server = "strata"`、`model` 填引擎上的名稱；Basalt 上用 `delegate_task` 的 `model` 參數帶 `flash-next-xxs`、`flash-next-gsq`，測前用 `POST /v1/load` 先載入（載入各約 `40` 秒，不計入任何任務的耗時）。
+- **`GSQ-RCO IQ3_S` 的 `.basalt` 怎麼做**：用 Basalt `v0.7.1` 原始碼的 `tools/convert/convert.py --gguf <Strata 的 GGUF 第 1 片> --sections-from <UD-IQ3_XXS 的 .basalt>`，轉換 `226` 秒。`--sections-from` 讓 drafter（MTP）與 vision 區段從 `UD-IQ3_XXS` 的 pack 原樣複製，所以這個 pack 的 MTP drafter 不是 `GSQ-RCO` 專用的；experts（`50,292,326,400` bytes）與 dense（`1,538,035,200` bytes）的大小與 Strata 自己的 pack 完全相同。轉完用 `--verify` 比對來源 GGUF：`1224` 個張量、`0` 個不同。轉換器會警告自己轉的 pack 比官方的慢，所以這組的速度數字只能參考。
 
 ### 兩批專案
 
@@ -97,44 +100,107 @@ Flash-Next 這幾個檔案大小接近（Basalt `IQ2_XS` 79.9 GB、Strata `IQ3_S
 
 Basalt 的回應沒有 reasoning tokens 的分項，所以這裡沒有「其中 reasoning」一列（輸出 tokens 已包含思考）。
 
-### 2.3 並排（每格 6 次）
+### 2.3 Basalt 上的 Flash-Next `GSQ-RCO IQ3_S`（Strata 的同一份權重，本份新測）
+
+| 任務 | 次 | 結果 | 耗時 | calls |
+| --- | --- | --- | --- | --- |
+| A | 1 | `gave_up`² | 478s | 30 |
+| A | 2 | `gave_up`² | 250s | 30 |
+| B | 1 | `success` | 631s | 24 |
+| B | 2 | `success` | 605s | 31 |
+| C | 1 | `success` | 457s | 39 |
+| C | 2 | `success` | 345s | 29 |
+| Y1 | 1 | `success` | 65s | 27 |
+| Y1 | 2 | `success` | 75s | 28 |
+| Y2 | 1 | `success` | 92s | 23 |
+| Y2 | 2 | `success` | 80s | 17 |
+| Y3 | 1 | `success` | 195s | 37 |
+| Y3 | 2 | `success` | 210s | 36 |
+| **合計** | | **10/12**（Rust `4/6`、Y `6/6`） | Rust 平均 461s、Y 平均 120s | Rust 平均 30.5、Y 平均 28.0 |
+
+² 兩次 A 都用完 `30` 個 tool calls、沒有自己呼叫 `finish`，之後的 verify 都因為同一個編譯錯誤失敗：`keep_eol` 與 `parse` 兩個函式是私有的（與 `IQ3_XXS` 的 A 第 1 次是同一種錯）。兩次都沒有用 `run_check`；兩次分別用了 `18`、`21` 個 calls 讀 `dep:` 路徑，而寫檔動作只有 `create_file` 與 `edit_file` 各 `1` 次。
+
+| 地端用量 | Rust（6 次） | Y（6 次） |
+| --- | --- | --- |
+| 輸出 tokens（平均） | 29.6k | 6.8k |
+| 第一次 verify 就過 | 4/6 | 6/6 |
+| 最終通過 | 4/6 | 6/6 |
+| Prompt cache 命中率 | 88%–95% | 88%–95% |
+
+B、C 的 `4` 次都有用 `run_check`（各 `2`–`3` 次），A 的 `2` 次都沒有。同樣沒有 reasoning tokens 分項。
+
+### 2.4 並排（每格 6 次）
 
 下表標「12-05」「12-07」的欄位，數字取自該份報告，不是這份新測的。
 
-| | qwen4：Strata 舊版（12-05） | qwen4：Strata 新版 | qwen4：Basalt（12-07） | flash-next：Strata 舊版（12-05） | flash-next：Strata 新版 | flash-next：Basalt `IQ2_XS`（12-07） | flash-next：Basalt `IQ3_XXS` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 量化 | `UD-Q4_K_XL` | `UD-Q4_K_XL` | `NVFP4` | `GSQ-RCO-IQ3_S` | `GSQ-RCO-IQ3_S` | `UD-IQ2_XS` | `UD-IQ3_XXS` |
-| llm-bridge 版本 | 舊 | 新 | 新 | 舊 | 新 | 新 | 新 |
-| Rust 通過 | 3/6 | **6/6** | **6/6** | 6/6 | **6/6** | 5/6 | 5/6 |
-| Rust 第一次 verify 就過 | 1/6 | 6/6 | 5/6 | 5/6 | 6/6 | 5/6 | 5/6 |
-| Rust 平均耗時 | 110s | 78s | 64s | 369s | 267s | 497s | 451s |
-| Rust 平均 calls | 23 | 17.0 | 18.5 | 25 | 23.2 | 31.3 | 25.8 |
-| Rust 平均輸出 tokens | 10.0k | 6.9k | 6.7k | 19.0k | 14.3k | 34.3k | 30.3k |
-| Y 通過 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
-| Y 平均耗時 | 27s | 29s | 21s | 94s | 80s | 107s | 102s |
-| Y 平均輸出 tokens | 2.4k | 2.2k | 2.4k | 4.1k | 3.5k | 6.8k | 5.6k |
+| | qwen4：Strata 舊版（12-05） | qwen4：Strata 新版 | qwen4：Basalt（12-07） | flash-next：Strata 舊版（12-05） | flash-next：Strata 新版 | flash-next：Basalt `IQ2_XS`（12-07） | flash-next：Basalt `IQ3_XXS` | flash-next：Basalt `GSQ-RCO IQ3_S` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 量化 | `UD-Q4_K_XL` | `UD-Q4_K_XL` | `NVFP4` | `GSQ-RCO-IQ3_S` | `GSQ-RCO-IQ3_S` | `UD-IQ2_XS` | `UD-IQ3_XXS` | `GSQ-RCO-IQ3_S`（同 Strata 的檔） |
+| llm-bridge 版本 | 舊 | 新 | 新 | 舊 | 新 | 新 | 新 | 新 |
+| Rust 通過 | 3/6 | **6/6** | **6/6** | 6/6 | **6/6** | 5/6 | 5/6 | 4/6 |
+| Rust 第一次 verify 就過 | 1/6 | 6/6 | 5/6 | 5/6 | 6/6 | 5/6 | 5/6 | 4/6 |
+| Rust 平均耗時 | 110s | 78s | 64s | 369s | 267s | 497s | 451s | 461s |
+| Rust 平均 calls | 23 | 17.0 | 18.5 | 25 | 23.2 | 31.3 | 25.8 | 30.5 |
+| Rust 平均輸出 tokens | 10.0k | 6.9k | 6.7k | 19.0k | 14.3k | 34.3k | 30.3k | 29.6k |
+| Y 通過 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
+| Y 平均耗時 | 27s | 29s | 21s | 94s | 80s | 107s | 102s | 120s |
+| Y 平均輸出 tokens | 2.4k | 2.2k | 2.4k | 4.1k | 3.5k | 6.8k | 5.6k | 6.8k |
+
+### 2.5 對照檢查：取樣、思考等級與每輪輸出量
+
+這一節是為了回答「Basalt 上輸出多一倍，是不是設定不同造成的」，分三部分。
+
+**取樣預設（讀兩邊的原始碼與設定檔，不是實測）。** llm-bridge 不送任何取樣參數（`temperature`、`top_p`、`top_k` 在原始碼裡都沒有）。Strata（目前啟用的元件版本 `0.1.76`；測試當時是否同一版未核對）對沒指定取樣的請求，用 model card 的值：`temperature 1.0`、`top_p 0.95`、`top_k 20`；只有 `qwen35moe` 家族才會改走 greedy，Flash-Next（`qwen4exp`）不在其中。使用者的 Strata 設定檔裡沒有 `sampling` 欄位。Basalt 從 pack 的 metadata 讀到同樣的 `1.0`／`0.95`／`20`。兩邊的取樣預設一樣。Strata 的桌面程式另有一層「Chat 設定」可能覆寫，從檔案看不出來。
+
+**`reasoning_effort` 在 Basalt 上有生效（單輪對話、同一個提示、每個等級各 `1` 次）：**
+
+| 等級 | 輸出 tokens | 思考文字（字元） | 回答文字（字元） |
+| --- | --- | --- | --- |
+| `none` | 542 | 0 | 2,127 |
+| `low` | 1,378 | 856 | 3,052 |
+| `medium` | 1,682 | 1,357 | 3,750 |
+| `high` | 7,525 | 21,932 | 3,244 |
+
+兩邊對 `low` 注入的都是模板裡同一句話（`Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.`）。同一個提示在 Strata 上的結果沒有量，所以這個表只證明 Basalt 的 `low` 有作用，不能比較兩個引擎。
+
+**每輪輸出量（Rust 任務，每組 `6` 次，資料取自每次執行的每輪 `completion_tokens`）：**
+
+| | Strata `IQ3_S`（新版） | Basalt `IQ3_XXS` | Basalt `GSQ-RCO IQ3_S` |
+| --- | --- | --- | --- |
+| 總輪數 | 108 | 118 | 138 |
+| 每次平均輪數 | 18.0 | 19.7 | 23.0 |
+| 每輪輸出，中位數 | 266 | 945 | 860 |
+| 每輪輸出，平均 | 794 | 1,542 | 1,286 |
+| 每輪輸出超過 2,000 tokens 的比例 | 12% | 32% | 23% |
+
+輪數只差 `1.1`–`1.3` 倍，但每輪輸出的中位數差 `3.2`–`3.6` 倍。也就是說，Basalt 上輸出變多，主要是每一輪寫得比較長（連一般的工具呼叫輪都是），不是多跑很多輪。
 
 ## 3. 觀察
 
 - **llm-bridge 新版本身就有明顯效果。** 同一個引擎、同一個模型檔，只換 llm-bridge 版本：qwen4 的 Rust 通過從 `3/6` 變 `6/6`，第一次 verify 就過從 `1/6` 變 `6/6`；12-05 在任務 B 失手的兩次，這次都過了。flash-next 本來就通過，但輸出從 `19.0k` 降到 `14.3k`，耗時從 `369s` 降到 `267s`。這個版本差包含 `run_check`、`delete_file`／`move_file`、`dep:` 路徑與其他改動，這裡分不出是哪一個；新版的 qwen4 在 Strata 與 Basalt 的 `24` 次都用了 `run_check`，從未用到 `dep:` 路徑。
 - **qwen4 換引擎、換量化後，表現相近。** `UD-Q4_K_XL`（Strata）對 `NVFP4`（Basalt）：Rust 平均 `78s` 對 `64s`，輸出 `6.9k` 對 `6.7k`，通過都是 `6/6`。所以 12-07 裡 qwen4 全過，要歸因於 llm-bridge 新版，不是 Basalt 或 NVFP4。
 - **Flash-Next 在 Basalt 上，`IQ2_XS` 與 `IQ3_XXS` 差不多，兩者都比 Strata 的 `IQ3_S` 囉嗦。** `IQ2_XS` 對 `IQ3_XXS`：Rust 平均輸出 `34.3k` 對 `30.3k`，耗時 `497s` 對 `451s`，通過都是 `5/6`；Y 平均輸出 `6.8k` 對 `5.6k`。Strata `IQ3_S`（新版）是 Rust 輸出 `14.3k`、耗時 `267s`。也就是說，在 Basalt 的 `UD-` 系列內把檔案從 79.9 GB 加到 87.6 GB，只讓差距縮小一點點，沒有接近 Strata 的數字。
-- **所以 12-07 裡 flash-next 的退步，不能用「`IQ2_XS` 位元太低」解釋。** 剩下的候選原因有兩個，這份資料分不開：量化配方（`UD-` 對 `GSQ-RCO`），或 Basalt 對這個模型的處理（取樣預設、MTP 預測解碼等；兩者的差異這份沒有逐項比對）。
-- **Basalt 上的生成速度沒有比較慢。** 以平均輸出 tokens 除以平均耗時粗估（含工具執行時間），Rust 任務 Strata `IQ3_S` 約 `53` tok/s、Basalt `IQ3_XXS` 約 `67` tok/s、Basalt `IQ2_XS` 約 `69` tok/s。慢是因為寫得多：Rust 輸出約為 `2.1` 倍（`30.3k` 對 `14.3k`）。
-- **Flash-Next 在任務 A 花很多 tool calls 在 `dep:` 路徑（讀依賴套件原始碼）上，Basalt 上更多。** 從每個任務的工具呼叫紀錄統計，`dep:` 只被 flash-next 用過，而且只出現在 A（依賴 `toml_edit`）：Strata 新版 `6`、`11` 個（該次共 `21`、`28` 個 calls），Basalt `IQ2_XS` 為 `18`、`14` 個（共 `31`、`30`），Basalt `IQ3_XXS` 為 `15`、`16` 個（共 `30`、`31`）。qwen4 在新版 llm-bridge 下的 `24` 次（Strata、Basalt 各 `12` 次）一次都沒用到。
-- **Basalt 上的 flash-next 在任務 A 全部撞到 tool-call 上限。** `IQ2_XS` 與 `IQ3_XXS` 各 `2` 次，共 `4/4` 次 A 在上限時還沒呼叫 `finish`（`2` 次仍通過、`2` 次失敗）；Strata `IQ3_S` 的 A 兩次都在 `28` 個 calls 以內自己收尾。這 `4` 次也都沒有用 `run_check`，Strata 的兩次分別用了 `2`、`3` 次；qwen4 在 Basalt 的 A 有用 `run_check`（`1`、`3` 次）。上限被讀依賴原始碼吃掉近一半，是這個差別的一個可能原因，但這是 `4` 對 `2` 次的觀察，不是結論。
-- **Flash-Next 在 Basalt 上唯一的兩次失敗，錯誤類型不同。** `IQ2_XS` 的 A 第 2 次是 `toml_edit` 的 API 用錯；`IQ3_XXS` 的 A 第 1 次是漏改既有函式的可見性。兩次都是用完 tool calls 後才驗證，過程中沒有跑 `run_check`。
-- **簡單明確的任務所有組合都過。** 專案 Y 的 `6` 組（每組 `6` 次）全部 `6/6`；差別只在耗時與輸出量。
+- **所以 12-07 裡 flash-next 的退步，不能用「`IQ2_XS` 位元太低」解釋。**
+- **同一份權重放到 Basalt 上，仍然比 Strata 囉嗦，所以不是量化配方。** 第四組用的是 Strata 那份 `GSQ-RCO IQ3_S`（`--verify` `0` 個張量不同），在 Basalt 上 Rust 平均輸出 `29.6k`、耗時 `461s`、通過 `4/6`，與 Basalt 的 `UD-IQ3_XXS`（`30.3k`、`451s`、`5/6`）幾乎一樣，而 Strata 是 `14.3k`、`267s`、`6/6`。Web 專案也是同方向（耗時 `120s` 對 `80s`，輸出 `6.8k` 對 `3.5k`，都是 `6/6`）。三種不同量化在 Basalt 上的表現相近，同一份權重換到 Strata 就明顯不同，剩下的差別在引擎或引擎的設定。
+- **差別在每一輪寫得比較長，不是輪數變多。** 見 §2.5：每次平均輪數 Strata `18.0`、Basalt `19.7`–`23.0`；但每輪輸出的中位數是 `266` 對 `860`–`945` tokens。取樣預設（讀兩邊原始碼與設定）一樣；`reasoning_effort: low` 在 Basalt 上有效，注入的句子也與 Strata 相同。所以這個差別不是取樣或思考等級造成的，原因還沒找到。
+- **一個沒有驗證的線索：思考迴圈的防護。** Strata 的伺服器層會每隔 `512` 個輸出 token 檢查一次思考內容，若最近 `2000` 字中有 `25%` 落在重複三次的 `12` 字片語裡就結束思考；Basalt 預設只在「同一個 token 連續重複 `256` 次」時才結束思考（`thinking-loop-tokens`）。這可能讓 Strata 的思考比較短，但我沒有在 Strata 的 log 裡找到這個機制觸發的紀錄，所以只是候選。
+- **Basalt 上的生成速度沒有比較慢。** 以平均輸出 tokens 除以平均耗時粗估（含工具執行時間），Rust 任務 Strata `IQ3_S` 約 `53` tok/s、Basalt `IQ3_XXS` 約 `67` tok/s、Basalt `IQ2_XS` 約 `69` tok/s、Basalt `GSQ-RCO IQ3_S` 約 `64` tok/s（這組的 pack 是自己轉的，轉換器說明自己轉的 pack 比官方的慢）。慢是因為寫得多：Rust 輸出約為 `2.1` 倍（`30.3k` 對 `14.3k`）。
+- **Flash-Next 在任務 A 花很多 tool calls 在 `dep:` 路徑（讀依賴套件原始碼）上，Basalt 上更多。** 從每個任務的工具呼叫紀錄統計，`dep:` 只被 flash-next 用過，而且只出現在 A（依賴 `toml_edit`）：Strata 新版 `6`、`11` 個（該次共 `21`、`28` 個 calls），Basalt `IQ2_XS` 為 `18`、`14` 個（共 `31`、`30`），Basalt `IQ3_XXS` 為 `15`、`16` 個（共 `30`、`31`），Basalt `GSQ-RCO IQ3_S` 為 `18`、`21` 個（共 `30`、`30`）。qwen4 在新版 llm-bridge 下的 `24` 次（Strata、Basalt 各 `12` 次）一次都沒用到。
+- **Basalt 上的 flash-next 在任務 A 全部撞到 tool-call 上限。** `IQ2_XS`、`IQ3_XXS`、`GSQ-RCO IQ3_S` 各 `2` 次，共 `6/6` 次 A 在上限時還沒呼叫 `finish`（`2` 次仍通過、`4` 次失敗）；Strata `IQ3_S` 的 A 兩次都在 `28` 個 calls 以內自己收尾。Basalt 這 `6` 次也都沒有用 `run_check`，Strata 的兩次分別用了 `2`、`3` 次；qwen4 在 Basalt 的 A 有用 `run_check`（`1`、`3` 次）。`GSQ-RCO IQ3_S` 的 `dep:` 讀取是 `18`、`21` 個（共 `30`、`30`）。上限被讀依賴原始碼吃掉一半以上，是這個差別的一個可能原因，但這是 `6` 對 `2` 次的觀察，不是結論。
+- **Flash-Next 在 Basalt 上的 `4` 次失敗，有 `3` 次是同一種錯。** `IQ2_XS` 的 A 第 2 次是 `toml_edit` 的 API 用錯；`IQ3_XXS` 的 A 第 1 次與 `GSQ-RCO IQ3_S` 的 A 兩次，都是漏改既有函式（`keep_eol`、`parse`）的可見性，編譯錯誤 `E0603`。這 `4` 次都是用完 tool calls 後才驗證，過程中沒有跑 `run_check`。
+- **簡單明確的任務所有組合都過。** 專案 Y 的 `8` 組（每組 `6` 次）全部 `6/6`；差別只在耗時與輸出量。
 
 ## 4. 限制
 
 - **樣本小**：每格只有 `2` 次，每組 `6`–`12` 次。通過率的差別（`5/6` 對 `6/6`）只差一次，不能當證據；耗時與輸出量的差別因為在三個 Rust 任務上方向一致，才比較可信，但仍不是統計結論。
-- **引擎與量化仍混在一起。** Strata 的 flash-next 是 `GSQ-RCO-IQ3_S`，Basalt 的是 Unsloth 動態量化；沒有任何一組是「同一個量化檔放在兩個引擎上」，所以仍無法說差異來自量化配方還是引擎。要分開，需要把 Strata 的 `IQ3_S` 轉成 `.basalt`（轉換器不在 release 壓縮檔內，且這個 GGUF 不是 Unsloth 的檔，能否轉換未驗證），或在 Strata 上載入 `UD-IQ2_XS`／`UD-IQ3_XXS` 的 GGUF。
-- **其他未比對的差異。** 引擎的取樣預設（Basalt 從模型檔讀到 `temperature 1.0`、`top_p 0.95`、`top_k 20`）、KV 快取型別（Basalt 用 `int8`）、MTP 預測解碼（Basalt 開啟，`spec=8`）在兩個引擎上不一定一致，這份沒有逐項核對。
+- **量化配方與引擎已分開，但「引擎」裡還有多個變數沒拆。** 第四組讓同一份權重在兩個引擎上跑，結果說明差別不在量化配方；但「引擎」同時包含 MTP 預測解碼的設定（Strata `--spec 4 --spec-min-p 0.5`，用自己的 drafter；Basalt `spec=8`，這組的 drafter 取自 `UD-IQ3_XXS` 的 pack）、專家快取與預取策略、思考迴圈防護（§3）、伺服器層對提示與工具呼叫的處理。這份沒有逐項關掉或對齊，所以不能說差別來自哪一項。
+- **已對照的設定：** 取樣預設一樣（讀原始碼，非實測）；KV 型別兩邊都是 `int8`；最大 context 兩邊目前都設 `262144`（Strata 的設定檔取自使用者貼出的目前設定，測試當時是否相同未核對）；`reasoning_effort` 在 Basalt 上有效（只量了 Basalt，單輪 `1` 次）。
+- **沒有量的對照：** 同一個提示在 Strata 上各思考等級的輸出量；兩個引擎對同一段多輪對話每輪的思考長度。這兩項是下一步最直接的檢查。
 - **llm-bridge 版本差無法細分。** 新舊版之間有多個改動，這份只能說「新版比舊版好」，不能說是哪個改動。
-- **並排表混用了不同日期的資料。** 標 12-05、12-07 的欄位取自原報告，執行時間與環境（Strata 當時的設定、Basalt 的載入狀態）不是同一次；只有「Strata 新版」與「Basalt `IQ3_XXS`」是這份新測，且 Basalt `IQ3_XXS` 與 12-07 的 `IQ2_XS` 是同一個 llm-bridge 版本、同一組設定。
+- **並排表混用了不同日期的資料。** 標 12-05、12-07 的欄位取自原報告，執行時間與環境（Strata 當時的設定、Basalt 的載入狀態）不是同一次；只有「Strata 新版」、「Basalt `IQ3_XXS`」與「Basalt `GSQ-RCO IQ3_S`」是這份新測，且它們與 12-07 的 `IQ2_XS` 是同一個 llm-bridge 版本、同一組設定。
 - **任務描述寫得很具體**：描述幾乎把介面、行為甚至文案都列出來，測試也在專案裡。含糊的描述、沒有測試的任務，結果可能不同。
 - **沒有雲端 agent**：量不到雲端的規劃、審查、等待輪詢的消耗，也量不到「地端失敗後雲端接手」的成本，所以不能換算淨省多少雲端額度。
 - **技術棧有限**：只有 Rust 與 TypeScript。
-- **模型換載**：Strata 為手動換載，換載時間不計入任何任務；Basalt `IQ3_XXS` 為測前預載。
+- **模型換載**：Strata 為手動換載，換載時間不計入任何任務；Basalt `IQ3_XXS`、`GSQ-RCO IQ3_S` 為測前預載。`GSQ-RCO IQ3_S` 載入後不久，曾有別的用戶端要求 `qwen4`，把模型換掉了一次（不是這個測試發的請求）；我重新載入後，測試期間沒有再被換掉，但沒有逐次核對每個任務執行時載入的是哪個模型。
+- **自己轉的 pack**：`GSQ-RCO IQ3_S` 的 `.basalt` 是我用轉換器轉的，drafter 取自別的 pack；轉換器說明自己轉的 pack 比官方的慢，所以這組的速度只能參考。權重本身已由 `--verify` 確認與來源一致。
 - **Basalt 沒有回報 reasoning tokens**：無法拆出 Basalt 上的思考量，只能比輸出總量。

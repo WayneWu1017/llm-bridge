@@ -28,6 +28,7 @@
 | `qwen4-nvfp4` | `basalt-0.7.1` | `Qwen4-35B-A3B NVFP4`（`Qwen4-35B-A3B-NVFP4.basalt`） | `qwen4` | KV `int8`，`max-context: 262144` | 35B（A3B） |
 | `flash-next-iq2xs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next IQ2_XS`（`Qwen3.8-FN-UD-IQ2_XS.basalt`，79.9 GB） | `flash-next` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
 | `flash-next-iq3xxs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next UD-IQ3_XXS`（`Qwen3.8-FN-UD-IQ3_XXS.basalt`，87.6 GB） | `flash-next-xxs` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
+| `flash-next-gsq` | `basalt-0.7.1` | `Qwen3.8-Flash-Next GSQ-RCO IQ3_S`（`Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt`，87.6 GB，由 Strata 用的 GGUF 轉出，權重與 `flash-next-iq3s` 相同） | `flash-next-gsq` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
 
 ## 舊報告怎麼讀
 
