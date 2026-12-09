@@ -17,7 +17,7 @@ use crate::sandbox::Sandbox;
 use crate::store::{TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::truncate_output;
 
-use super::todo::Todo;
+use super::todo::{Todo, render_todos, restore_from_history, unfinished_summary};
 use super::tools::{check_tool_def, local_tool_defs, tool_label};
 use super::{ACCOUNT_REQUEST, HarnessOutcome, NUDGE, TaskInput};
 use crate::verify::{VerifyResult, run_verify_cancellable};
@@ -85,7 +85,10 @@ pub async fn run_task(
         progress,
         stop: None,
         reminded: false,
-        todos: Vec::new(),
+        todos: input
+            .resume
+            .as_ref()
+            .map_or_else(Vec::new, |r| restore_from_history(&r.history)),
     };
     let started = Instant::now();
     let mut status = run.drive(backend, &input, limits, &cancel, started).await;
@@ -119,7 +122,7 @@ pub async fn run_task(
     run.stats.elapsed = started.elapsed();
     let _ = run.rec.finalize();
     let changes = compute_changes(&run.sb, &run.rec.touched());
-    let note = if run.account.is_empty() {
+    let mut note = if run.account.is_empty() {
         run.note.clone()
     } else {
         format!(
@@ -127,6 +130,13 @@ pub async fn run_task(
             run.note, run.account
         )
     };
+    // Only for a task that did not succeed: the final status, after the post-limit verify.
+    if status != TaskStatus::Success && !run.todos.is_empty() {
+        note.push_str(&format!(
+            "\ntodo list at the end (the model's own claim; llm-bridge has not checked it):\n{}",
+            render_todos(&run.todos)
+        ));
+    }
     let report = render(
         &input.id,
         status,
@@ -174,6 +184,7 @@ pub fn limit_reminder(
     max_calls: u32,
     elapsed: Duration,
     timeout: Duration,
+    unfinished: &str,
 ) -> Option<String> {
     let calls_left = max_calls.saturating_sub(tool_calls);
     if calls_left == 0 {
@@ -189,10 +200,14 @@ pub fn limit_reminder(
         .as_secs()
         .div_ceil(60)
         .max(1);
-    Some(format!(
+    let mut tip = format!(
         "Only {calls_left} tool calls left (about {minutes_left} minutes). \
 Stop exploring: make the remaining edits now and call finish."
-    ))
+    );
+    if !unfinished.is_empty() {
+        tip.push_str(&format!("\nUnfinished: {unfinished}"));
+    }
+    Some(tip)
 }
 
 impl Run {
@@ -369,6 +384,7 @@ impl Run {
                     input.max_tool_calls,
                     started.elapsed(),
                     budget,
+                    &unfinished_summary(&self.todos),
                 );
                 if let Some(tip) = tip {
                     // Appended, never inserted: earlier messages stay byte-identical for the cache.

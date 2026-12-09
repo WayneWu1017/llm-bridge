@@ -1,5 +1,7 @@
 //! The model's own checklist: `todo_write` replaces the whole list each call.
 
+use crate::llm::ChatMessage;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TodoStatus {
     Pending,
@@ -66,6 +68,38 @@ pub(super) fn parse_todos(args: &serde_json::Value) -> Result<Vec<Todo>, String>
     Ok(todos)
 }
 
+/// The items that are not completed, for the near-limit reminder: at most 5, then `+N more`.
+/// Empty when everything is done (or there is no list).
+pub(super) fn unfinished_summary(todos: &[Todo]) -> String {
+    let open: Vec<&str> = todos
+        .iter()
+        .filter(|t| t.status != TodoStatus::Completed)
+        .map(|t| t.content.as_str())
+        .collect();
+    let mut shown: Vec<String> = open.iter().take(5).map(|s| s.to_string()).collect();
+    if open.len() > 5 {
+        shown.push(format!("+{} more", open.len() - 5));
+    }
+    shown.join("; ")
+}
+
+/// The list as it stood at the last `todo_write` call in a saved conversation that worked.
+/// A call that would have been refused (bad JSON, bad status, too long) changed nothing then,
+/// so it is skipped now too. No such call: an empty list.
+pub(super) fn restore_from_history(history: &[ChatMessage]) -> Vec<Todo> {
+    history
+        .iter()
+        .rev()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flat_map(|calls| calls.iter().rev())
+        .filter(|c| c.function.name == "todo_write")
+        .find_map(|c| {
+            let args = serde_json::from_str::<serde_json::Value>(&c.function.arguments).ok()?;
+            parse_todos(&args).ok()
+        })
+        .unwrap_or_default()
+}
+
 /// The list as text the model sees back: one line per item plus a done count.
 pub(super) fn render_todos(todos: &[Todo]) -> String {
     if todos.is_empty() {
@@ -91,6 +125,7 @@ pub(super) fn render_todos(todos: &[Todo]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::{FunctionCall, ToolCall};
     use serde_json::json;
 
     fn item(content: &str, status: &str) -> serde_json::Value {
@@ -194,5 +229,83 @@ mod tests {
     #[test]
     fn render_of_an_empty_list() {
         assert_eq!(render_todos(&[]), "(no items)");
+    }
+
+    fn todo(content: &str, status: TodoStatus) -> Todo {
+        Todo {
+            content: content.into(),
+            status,
+        }
+    }
+
+    #[test]
+    fn unfinished_lists_at_most_five_then_more() {
+        let list: Vec<Todo> = (1..=7)
+            .map(|i| todo(&format!("t{i}"), TodoStatus::Pending))
+            .collect();
+        assert_eq!(unfinished_summary(&list), "t1; t2; t3; t4; t5; +2 more");
+    }
+
+    #[test]
+    fn unfinished_skips_completed_items() {
+        let list = [
+            todo("done", TodoStatus::Completed),
+            todo("a", TodoStatus::Pending),
+            todo("b", TodoStatus::InProgress),
+        ];
+        assert_eq!(unfinished_summary(&list), "a; b");
+    }
+
+    #[test]
+    fn unfinished_is_empty_when_all_done() {
+        assert_eq!(unfinished_summary(&[todo("x", TodoStatus::Completed)]), "");
+        assert_eq!(unfinished_summary(&[]), "");
+    }
+
+    fn call_msg(args: &str) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "c".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "todo_write".into(),
+                    arguments: args.into(),
+                },
+            }]),
+            tool_call_id: None,
+        }
+    }
+
+    const LIST_A: &str = r#"{"todos":[{"content":"a","status":"pending"}]}"#;
+    const LIST_B: &str = r#"{"todos":[{"content":"b","status":"in_progress"}]}"#;
+
+    #[test]
+    fn restore_takes_the_last_valid_todo_write() {
+        let history = [call_msg(LIST_A), call_msg(LIST_B)];
+        assert_eq!(
+            restore_from_history(&history),
+            vec![todo("b", TodoStatus::InProgress)]
+        );
+    }
+
+    #[test]
+    fn restore_skips_a_broken_todo_write() {
+        let history = [
+            call_msg(LIST_A),
+            call_msg("{not json"),
+            call_msg(r#"{"todos":[{"content":"x","status":"done"}]}"#),
+        ];
+        assert_eq!(
+            restore_from_history(&history),
+            vec![todo("a", TodoStatus::Pending)]
+        );
+    }
+
+    #[test]
+    fn restore_is_empty_without_any_todo_write() {
+        assert!(restore_from_history(&[]).is_empty());
+        assert!(restore_from_history(&[ChatMessage::user("hi")]).is_empty());
     }
 }
