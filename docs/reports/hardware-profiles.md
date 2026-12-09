@@ -18,6 +18,7 @@
 | --- | --- | --- | --- | --- |
 | `strata` | Strata 桌面版 | `http://127.0.0.1:47831/v1` | 否（未載入的模型回 404；要在 Strata 介面手動換） | 版本待補 |
 | `basalt-0.7.1` | Basalt v0.7.1（Strata 的分支，Blackwell 專用引擎） | `http://127.0.0.1:8080/v1` | 是（依請求的 `model` 欄位；2026-12-07 已用 llm-bridge 實測） | Windows 上無法把模型停放在 RAM，每次換模型都重新載入：qwen4 → flash-next 約 35 秒，反向約 27 秒 |
+| `basalt-0.7.1-effortend` | Basalt v0.7.1 加一個本機 patch：`serve/service.py` 讓 `effort_end`（非預設的思考等級改成放在 prompt 最後的 system 輪，與 Strata 的 `effort_position: end` 相同）由環境變數 `BASALT_EFFORT_END=1` 開啟 | `http://127.0.0.1:8080/v1` | 是（同 `basalt-0.7.1`） | **必須以 `BASALT_EFFORT_END=1` 啟動才有效；沒帶就等於 `basalt-0.7.1`，而 llm-bridge 與報告都看不出差別。** 發行檔沒有這個設定，patch 與還原工具不在這個 repo，在 `D:\basalt\patches\effort-end`；已向上游提 [issue #1881](https://github.com/jesdga95/basalt/issues/1881)。原因與驗證見 [2026-12-08 報告](model-comparison/2026-12-08-isolating-version-engine-quant.md) §2.6、§2.7 |
 
 ## 模型設定
 
@@ -29,6 +30,7 @@
 | `flash-next-iq2xs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next IQ2_XS`（`Qwen3.8-FN-UD-IQ2_XS.basalt`，79.9 GB） | `flash-next` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
 | `flash-next-iq3xxs` | `basalt-0.7.1` | `Qwen3.8-Flash-Next UD-IQ3_XXS`（`Qwen3.8-FN-UD-IQ3_XXS.basalt`，87.6 GB） | `flash-next-xxs` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
 | `flash-next-gsq` | `basalt-0.7.1` | `Qwen3.8-Flash-Next GSQ-RCO IQ3_S`（`Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt`，87.6 GB，由 Strata 用的 GGUF 轉出，權重與 `flash-next-iq3s` 相同） | `flash-next-gsq` | KV `int8`，`max-context: 262144` | 約 125B（同 `flash-next-iq3s` 的基底模型） |
+| `flash-next-gsq-effortend` | `basalt-0.7.1-effortend` | 同 `flash-next-gsq`（`Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt`） | `flash-next-gsq` | KV `int8`，`max-context: 262144`，`tail-role-token: 8678`（`system` 的 token id，只幫忙保住 prompt cache 的檢查點） | 約 125B（同 `flash-next-gsq`） |
 
 ## 舊報告怎麼讀
 
