@@ -13,7 +13,7 @@
 - **測試日期**：`2026-12-07`～`2026-12-08`
 - **llm-bridge 版本**：`0.3.0`（PR #29 的最終內容，與合併後的 `main` 相同，release 建置）
 - **推論機**：`win-5060ti`（單 GPU，一次處理一個請求）
-- **引擎**：`strata`（兩個模型都是使用者在桌面程式手動換載）、`basalt-0.7.1`
+- **引擎**：`strata`（兩個模型都是使用者在桌面程式手動換載）、`basalt-0.7.1`；§2.7 只重測任務 A 用的是 `basalt-0.7.1-effortend`（`basalt-0.7.1` 加本機 patch，見[推論機台規格對照表](../hardware-profiles.md)），模型設定代號 `flash-next-gsq-effortend`
 - **雲端環境**：無。委派由腳本直接透過 MCP（stdio）呼叫 `delegate_task`，沒有雲端 agent 參與，所以這裡量不到雲端消耗，只量地端表現。
 - **這份新測的四組（各 `12` 次）**：
 
@@ -224,7 +224,7 @@ B、C 的 `4` 次都有用 `run_check`（各 `2`–`3` 次），A 的 `2` 次都
 
 ### 2.7 端到端：在 Basalt 上打開 `effort_end`，只重測任務 A（`4` 次）
 
-Basalt 發行檔沒有設定能打開這個功能，所以測試用的安裝做了兩處修改：`serve/service.py` 的 `self.effort_end = False` 改成「環境變數 `BASALT_EFFORT_END=1` 時為真」（另加 `import os`，其餘不變），以及 `flash-next-gsq` 那一項加 `"tail-role-token": 8678`（`system` 這個詞的 token id）。啟動時帶 `BASALT_EFFORT_END=1`。確認方式：同一個極短訊息（`hi`）的 prompt tokens，Basalt 在各等級是 `53`（預設）、`53`（`high`）、`79`（`medium`）、`83`（`low`）、`55`（`none`），與 Strata 逐一相同。其餘設定與 §2.3 的 `GSQ-RCO IQ3_S` 相同，只重跑任務 A，`4` 次（比其他組多，因為 A 是原本失敗的任務）。
+Basalt 發行檔沒有設定能打開這個功能，所以測試用的安裝（引擎代號 `basalt-0.7.1-effortend`）做了兩處修改：`serve/service.py` 的 `self.effort_end = False` 改成「環境變數 `BASALT_EFFORT_END=1` 時為真」（另加 `import os`，其餘不變），以及 `flash-next-gsq` 那一項加 `"tail-role-token": 8678`（`system` 這個詞的 token id）。啟動時帶 `BASALT_EFFORT_END=1`。確認方式：同一個極短訊息（`hi`）的 prompt tokens，Basalt 在各等級是 `53`（預設）、`53`（`high`）、`79`（`medium`）、`83`（`low`）、`55`（`none`），與 Strata 逐一相同。其餘設定與 §2.3 的 `GSQ-RCO IQ3_S` 相同，只重跑任務 A，`4` 次（比其他組多，因為 A 是原本失敗的任務）。
 
 | 次 | 結果 | 耗時 | calls | 自己呼叫 `finish` | `run_check` | `dep:` 讀取 | 輸出 tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- |
