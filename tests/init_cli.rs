@@ -92,5 +92,8 @@ fn cli_init_not_repo_fails() {
 fn cli_version() {
     let out = run(&["--version"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    // The list is how a user tells whether this build has the Basalt server type.
+    assert!(text.contains("server types: strata, basalt,"), "{text}");
 }

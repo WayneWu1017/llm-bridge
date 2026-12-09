@@ -14,7 +14,7 @@ use llm_bridge::store::{STALE_CONFIRM_SECS, TaskStore, now_secs};
 use llm_bridge::wait::wait_all_on_disk;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use llm_bridge::init::{self as setup, ALL_TARGETS, InitOptions};
 use rmcp::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
@@ -24,7 +24,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 /// MCP server that delegates coding tasks to a local LLM.
 /// Without a subcommand it runs as a stdio MCP server (that is how clients start it).
 #[derive(Parser)]
-#[command(name = "llm-bridge", version)]
+#[command(name = "llm-bridge")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -118,7 +118,14 @@ No config file yet: run `llm-bridge config` first to set the server address."
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    // clap keeps the version texts as 'static strings; this runs once per process.
+    let short: &'static str = Box::leak(llm_bridge::version::build_id().into_boxed_str());
+    let long: &'static str = Box::leak(llm_bridge::version::long_version().into_boxed_str());
+    let matches = Cli::command()
+        .version(short)
+        .long_version(long)
+        .get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.command {
         None => {
             // Clients always pipe stdin; a terminal means a person ran it by hand.
