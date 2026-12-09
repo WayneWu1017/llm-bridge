@@ -5,6 +5,9 @@ use super::{MAX_MOVE_BYTES, ToolError, looks_binary};
 use crate::sandbox::Sandbox;
 use crate::store::TaskRecorder;
 
+/// One `edit_file` call takes at most this many edits.
+pub const MAX_EDITS: usize = 20;
+
 pub fn edit_file(
     sb: &Sandbox,
     rec: &TaskRecorder,
@@ -12,19 +15,85 @@ pub fn edit_file(
     old_text: &str,
     new_text: &str,
 ) -> Result<String, ToolError> {
+    edit_file_many(
+        sb,
+        rec,
+        path,
+        &[(old_text.to_string(), new_text.to_string())],
+    )
+}
+
+/// Applies every edit in order to the in-memory content (all or nothing): the file is
+/// written once, after all of them succeeded.
+pub fn edit_file_many(
+    sb: &Sandbox,
+    rec: &TaskRecorder,
+    path: &str,
+    edits: &[(String, String)],
+) -> Result<String, ToolError> {
+    if edits.is_empty() {
+        return Err(ToolError::Invalid(
+            "edits is empty; give at least one {old_text, new_text} edit".into(),
+        ));
+    }
+    if edits.len() > MAX_EDITS {
+        return Err(ToolError::Invalid(format!(
+            "edits has {} items; max {MAX_EDITS} edits per call",
+            edits.len()
+        )));
+    }
     let abs = sb.resolve(path)?;
+    let bytes = std::fs::read(&abs)?;
+    if looks_binary(&bytes) {
+        return Err(ToolError::Binary(path.to_string()));
+    }
+    let mut content = String::from_utf8(bytes).map_err(|_| {
+        ToolError::Invalid(format!("'{path}' is not valid UTF-8; it cannot be edited"))
+    })?;
+    let n = edits.len();
+    for (i, (old_text, new_text)) in edits.iter().enumerate() {
+        match apply_edit(&content, path, old_text, new_text) {
+            Ok(next) => content = next,
+            Err(e) => {
+                // With one edit the message stays exactly as a single edit_file always was.
+                if n > 1 {
+                    return Err(ToolError::Invalid(format!("edit {} of {}: {e}", i + 1, n)));
+                }
+                return Err(e);
+            }
+        }
+    }
+    let (removed, added): (usize, usize) = edits
+        .iter()
+        .map(|(o, t)| (o.lines().count(), t.lines().count()))
+        .fold((0, 0), |(r, a), (o, t)| (r + o, a + t));
+    rec.before_write(&abs)?;
+    std::fs::write(&abs, content)?;
+    if n == 1 {
+        Ok(format!(
+            "edited {}: -{removed} +{added} lines",
+            sb.relative(&abs)
+        ))
+    } else {
+        Ok(format!(
+            "edited {}: {n} edits, -{removed} +{added} lines",
+            sb.relative(&abs)
+        ))
+    }
+}
+
+/// Applies one edit to `content`: returns the new text, or an error the caller may wrap.
+fn apply_edit(
+    content: &str,
+    path: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<String, ToolError> {
     if old_text.is_empty() {
         return Err(ToolError::Invalid(
             "old_text is empty; to add a new file use create_file".into(),
         ));
     }
-    let bytes = std::fs::read(&abs)?;
-    if looks_binary(&bytes) {
-        return Err(ToolError::Binary(path.to_string()));
-    }
-    let content = String::from_utf8(bytes).map_err(|_| {
-        ToolError::Invalid(format!("'{path}' is not valid UTF-8; it cannot be edited"))
-    })?;
     let (old, new) = if content.contains("\r\n") {
         (to_crlf(old_text), to_crlf(new_text))
     } else {
@@ -39,14 +108,7 @@ pub fn edit_file(
         1 => {}
         count => return Err(ToolError::NotUnique { count }),
     }
-    rec.before_write(&abs)?;
-    std::fs::write(&abs, content.replacen(old.as_str(), new.as_str(), 1))?;
-    Ok(format!(
-        "edited {}: -{} +{} lines",
-        sb.relative(&abs),
-        old_text.lines().count(),
-        new_text.lines().count()
-    ))
+    Ok(content.replacen(old.as_str(), new.as_str(), 1))
 }
 
 pub fn create_file(
@@ -522,5 +584,169 @@ mod tests {
             create_file(&sb, &rec, "../x", "a"),
             Err(ToolError::Sandbox(_))
         ));
+    }
+
+    #[test]
+    fn edits_apply_in_order() {
+        let (d, sb) = project();
+        let f = d.path().join("src/a.rs");
+        std::fs::write(&f, "one two").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits = [
+            ("one".to_string(), "1".to_string()),
+            ("two".to_string(), "2".to_string()),
+        ];
+        let out = edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap();
+        assert_eq!(out, "edited src/a.rs: 2 edits, -2 +2 lines");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1 2");
+    }
+
+    #[test]
+    fn edits_later_item_sees_earlier_result() {
+        let (d, sb) = project();
+        let f = d.path().join("src/a.rs");
+        std::fs::write(&f, "a c").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits = [
+            ("a".to_string(), "b".to_string()),
+            ("b c".to_string(), "d".to_string()),
+        ];
+        edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "d");
+    }
+
+    #[test]
+    fn edits_failure_leaves_the_file_untouched() {
+        let (d, sb) = project();
+        let f = d.path().join("src/a.rs");
+        let before: Vec<u8> = b"one two three".to_vec();
+        std::fs::write(&f, &before).unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits = [
+            ("one".to_string(), "1".to_string()),
+            ("nope".to_string(), "2".to_string()),
+            ("three".to_string(), "3".to_string()),
+        ];
+        let err = edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap_err();
+        assert!(err.to_string().starts_with("edit 2 of 3: "), "{err}");
+        assert_eq!(std::fs::read(&f).unwrap(), before);
+        assert!(rec.touched().is_empty());
+    }
+
+    #[test]
+    fn edits_not_unique_names_the_item() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.rs"), "x\nx\n").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits = [
+            ("x".to_string(), "y".to_string()),
+            ("x".to_string(), "z".to_string()),
+        ];
+        let err = edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("edit 1 of 2:"), "{msg}");
+        assert!(msg.contains("matches 2 places"), "{msg}");
+    }
+
+    #[test]
+    fn edits_keep_crlf() {
+        let (d, sb) = project();
+        let f = d.path().join("src/w.rs");
+        std::fs::write(&f, "line1\r\nline2\r\nline3\r\n").unwrap();
+        let edits = [
+            ("line1\nline2\n".to_string(), "one\ntwo\n".to_string()),
+            ("line3\n".to_string(), "three\n".to_string()),
+        ];
+        let (_x, _s, rec) = recorder(&sb);
+        edit_file_many(&sb, &rec, "src/w.rs", &edits).unwrap();
+        let after = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(after, "one\r\ntwo\r\nthree\r\n");
+        assert_eq!(after.matches('\n').count(), after.matches("\r\n").count());
+        // The 2nd edit is not found: the bytes stay as they were.
+        let (d, sb) = project();
+        let f = d.path().join("src/w.rs");
+        let before = b"line1\r\nline2\r\nline3\r\n".to_vec();
+        std::fs::write(&f, &before).unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits = [
+            ("line1\nline2\n".to_string(), "one\ntwo\n".to_string()),
+            ("nope\n".to_string(), "x\n".to_string()),
+        ];
+        let err = edit_file_many(&sb, &rec, "src/w.rs", &edits).unwrap_err();
+        assert!(err.to_string().starts_with("edit 2 of 2: "), "{err}");
+        assert_eq!(std::fs::read(&f).unwrap(), before);
+    }
+
+    #[test]
+    fn edits_snapshot_once_and_revert_restores() {
+        let (d, sb) = project();
+        let f = d.path().join("src/a.rs");
+        std::fs::write(&f, "one two three\n").unwrap();
+        let (_x, store, rec) = recorder(&sb);
+        let edits = [
+            ("one".to_string(), "1".to_string()),
+            ("two".to_string(), "2".to_string()),
+            ("three".to_string(), "3".to_string()),
+        ];
+        edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1 2 3\n");
+        revert(&store, &rec);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "one two three\n");
+    }
+
+    #[test]
+    fn edits_empty_list_is_invalid() {
+        let (_d, sb) = project();
+        let (_x, _s, rec) = recorder(&sb);
+        let err = edit_file_many(&sb, &rec, "src/a.rs", &[]).unwrap_err();
+        assert!(matches!(err, ToolError::Invalid(_)), "{err}");
+        assert!(rec.touched().is_empty());
+    }
+
+    #[test]
+    fn edits_over_the_cap_is_invalid() {
+        let (_d, sb) = project();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits: Vec<(String, String)> = (0..21)
+            .map(|i| (format!("x{i}"), format!("y{i}")))
+            .collect();
+        let err = edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap_err();
+        assert!(matches!(err, ToolError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("max 20"), "{err}");
+        assert!(rec.touched().is_empty());
+    }
+
+    #[test]
+    fn edits_empty_old_text_is_invalid() {
+        let (d, sb) = project();
+        let f = d.path().join("src/a.rs");
+        std::fs::write(&f, "a").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let edits = [
+            ("a".to_string(), "b".to_string()),
+            (String::new(), "c".to_string()),
+        ];
+        let err = edit_file_many(&sb, &rec, "src/a.rs", &edits).unwrap_err();
+        assert!(matches!(err, ToolError::Invalid(_)), "{err}");
+        assert!(err.to_string().starts_with("edit 2 of 2: "), "{err}");
+        assert!(err.to_string().contains("create_file"), "{err}");
+        // The first edit was fine, but nothing is written.
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a");
+    }
+
+    #[test]
+    fn single_edit_message_and_errors_are_unchanged() {
+        let (d, sb) = project();
+        let f = d.path().join("src/a.rs");
+        std::fs::write(&f, "old\n").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        assert_eq!(
+            edit_file(&sb, &rec, "src/a.rs", "old", "new").unwrap(),
+            "edited src/a.rs: -1 +1 lines"
+        );
+        let err = edit_file(&sb, &rec, "src/a.rs", "nope", "x").unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("edit 1 of 1"), "{msg}");
+        assert!(msg.contains("old_text was not found"), "{msg}");
     }
 }

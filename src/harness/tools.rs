@@ -8,7 +8,7 @@ use crate::tools::glob::glob;
 use crate::tools::grep::grep;
 use crate::tools::read::{list_dir, read_file};
 use crate::tools::truncate_output;
-use crate::tools::write::{create_file, delete_file, edit_file, move_file};
+use crate::tools::write::{create_file, delete_file, edit_file_many, move_file};
 
 use super::run::Run;
 
@@ -57,12 +57,16 @@ pub fn local_tool_defs(has_deps: bool) -> Vec<ToolDef> {
         ),
         def(
             "edit_file",
-            "Replace old_text with new_text in a file. old_text must match exactly one place.",
+            "Replace text in a file: old_text + new_text for one change, or edits [{old_text, new_text}, ...] for several changes in the same file (max 20, applied in order, all or nothing; each old_text must match exactly once at that point, after the earlier edits).",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "old_text": {"type": "string", "description": "Exact current text, copied without line numbers"},
-                "new_text": {"type": "string", "description": "Replacement text"}
-            }, "required": ["path", "old_text", "new_text"]}),
+                "new_text": {"type": "string", "description": "Replacement text"},
+                "edits": {"type": "array", "items": {"type": "object", "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"}
+                }, "required": ["old_text", "new_text"]}}
+            }, "required": ["path"]}),
         ),
         def(
             "create_file",
@@ -142,12 +146,9 @@ impl Run {
                 glob(&self.sb, pat, opt_str(&args, "path")).map_err(|e| e.to_string())
             }),
             "edit_file" => (|| {
-                let (p, old, new) = (
-                    arg(&args, "path")?,
-                    arg(&args, "old_text")?,
-                    arg(&args, "new_text")?,
-                );
-                edit_file(&self.sb, &self.rec, p, old, new).map_err(|e| e.to_string())
+                let p = arg(&args, "path")?;
+                let edits = edit_args(&args)?;
+                edit_file_many(&self.sb, &self.rec, p, &edits).map_err(|e| e.to_string())
             })(),
             "create_file" => (|| {
                 let (p, content) = (arg(&args, "path")?, arg(&args, "content")?);
@@ -193,6 +194,52 @@ fn arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("missing required string argument '{key}'"))
+}
+
+/// The edit pairs of an `edit_file` call: either `old_text` + `new_text`, or `edits`.
+fn edit_args(args: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    let either = "edit_file needs either old_text and new_text, or edits";
+    match args.get("edits") {
+        Some(edits) => {
+            if args.get("old_text").is_some() || args.get("new_text").is_some() {
+                return Err(format!(
+                    "{either}: do not combine edits with old_text / new_text"
+                ));
+            }
+            let Some(items) = edits.as_array() else {
+                return Err("'edits' must be a list of {old_text, new_text} objects".into());
+            };
+            if items.is_empty() {
+                return Err(
+                    "'edits' must not be empty; give at least one {old_text, new_text}".into(),
+                );
+            }
+            let mut pairs = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let item = item.as_object().ok_or_else(|| {
+                    format!("edits[{i}] must be an object with old_text and new_text")
+                })?;
+                let old = item
+                    .get("old_text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("edits[{i}] needs a string old_text"))?;
+                let new = item
+                    .get("new_text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("edits[{i}] needs a string new_text"))?;
+                pairs.push((old.to_string(), new.to_string()));
+            }
+            Ok(pairs)
+        }
+        None => {
+            if args.get("old_text").is_none() || args.get("new_text").is_none() {
+                return Err(format!("{either}: old_text and new_text are missing"));
+            }
+            let old = arg(args, "old_text")?;
+            let new = arg(args, "new_text")?;
+            Ok(vec![(old.to_string(), new.to_string())])
+        }
+    }
 }
 
 fn opt_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
