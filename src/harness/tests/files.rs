@@ -9,6 +9,7 @@ fn local_tools_are_defined() {
             "read_file",
             "list_dir",
             "grep",
+            "glob",
             "edit_file",
             "create_file",
             "delete_file",
@@ -117,6 +118,18 @@ async fn bad_arguments_for_delete_and_move_are_reported_as_errors() {
         r2[1].starts_with("Error:") && r2[1].contains("to"),
         "{r2:?}"
     );
+}
+
+#[tokio::test]
+async fn glob_through_the_loop() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![
+        tool_turn("glob", json!({"pattern": "*.txt"})),
+        tool_turn("finish", json!({"summary": "found the file"})),
+    ]);
+    let out = run(&e, &b, None, limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+    assert_eq!(tool_results(&b.requests()[1]), ["src/a.txt"]);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use serde_json::json;
 
 use crate::codegraph::{self};
 use crate::llm::ToolDef;
+use crate::tools::glob::glob;
 use crate::tools::grep::grep;
 use crate::tools::read::{list_dir, read_file};
 use crate::tools::truncate_output;
@@ -44,6 +45,14 @@ pub fn local_tool_defs(has_deps: bool) -> Vec<ToolDef> {
                 "pattern": {"type": "string", "description": "Regular expression"},
                 "path": {"type": "string", "description": format!("Limit to this file or directory{}", dep(", or dep:<package> to search a dependency"))},
                 "glob": {"type": "string", "description": "Only files matching this glob, e.g. *.rs"}
+            }, "required": ["pattern"]}),
+        ),
+        def(
+            "glob",
+            "Find files by name with a glob (respects .gitignore), e.g. \"**/*.test.ts\". A pattern without / matches at any depth; limit the directory with path.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Glob pattern, e.g. \"*.rs\" or \"src/**/Button*\""},
+                "path": {"type": "string", "description": format!("Limit to this directory{}", dep(", or dep:<package> to search a dependency"))}
             }, "required": ["pattern"]}),
         ),
         def(
@@ -129,6 +138,9 @@ impl Run {
                 )
                 .map_err(|e| e.to_string())
             }),
+            "glob" => arg(&args, "pattern").and_then(|pat| {
+                glob(&self.sb, pat, opt_str(&args, "path")).map_err(|e| e.to_string())
+            }),
             "edit_file" => (|| {
                 let (p, old, new) = (
                     arg(&args, "path")?,
@@ -152,7 +164,7 @@ impl Run {
                 None => Err(format!("unknown tool '{other}'")),
             },
             other => Err(format!(
-                "unknown tool '{other}'; available: read_file, list_dir, grep, edit_file, create_file, delete_file, move_file, finish"
+                "unknown tool '{other}'; available: read_file, list_dir, grep, glob, edit_file, create_file, delete_file, move_file, finish"
             )),
         };
         match result {

@@ -1,6 +1,8 @@
 //! read_file and list_dir.
 
-use super::{MAX_READ_LINES, MAX_WHOLE_READ_BYTES, ToolError, looks_binary, truncate_output};
+use super::{
+    MAX_READ_LINES, MAX_WHOLE_READ_BYTES, ToolError, looks_binary, project_walker, truncate_output,
+};
 use crate::sandbox::{Readable, Sandbox};
 
 /// File contents with 1-based line numbers, at most [`MAX_READ_LINES`] lines per call.
@@ -75,16 +77,7 @@ pub fn list_dir(sb: &Sandbox, path: &str) -> Result<String, ToolError> {
         return Err(ToolError::Invalid(format!("'{path}' is not a directory")));
     }
     let mut names = Vec::new();
-    let sb_filter = sb.clone();
-    let mut walk = ignore::WalkBuilder::new(&abs);
-    walk.max_depth(Some(1))
-        .hidden(false)
-        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()));
-    if dep {
-        // A dependency's own .gitignore says nothing about what the model should see.
-        walk.standard_filters(false);
-    }
-    let walker = walk.build();
+    let walker = project_walker(sb, &abs, dep).max_depth(Some(1)).build();
     for entry in walker {
         let entry = entry.map_err(|e| ToolError::Invalid(e.to_string()))?;
         if entry.depth() == 0 {

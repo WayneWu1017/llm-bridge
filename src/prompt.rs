@@ -6,7 +6,7 @@ pub fn system_prompt(has_codegraph: bool, has_check: bool, has_deps: bool) -> St
 You make the change described in the task by calling tools; you cannot run shell commands.
 
 How to work:
-1. Find the relevant code first. Read before you edit.
+1. Find the relevant code first (list_dir, glob for file names, grep for contents). Read before you edit.
 2. Edit with edit_file: old_text must be copied exactly from read_file output, \
 without the line-number prefix (the part before │), and must match exactly one place. \
 Include a few surrounding lines if the text is not unique.
@@ -69,6 +69,14 @@ mod tests {
             let p = system_prompt(false, has_check, false);
             assert!(p.contains("delete_file"), "{p}");
             assert!(p.contains("move_file"), "{p}");
+        }
+    }
+
+    #[test]
+    fn prompt_mentions_glob() {
+        for has_check in [false, true] {
+            let p = system_prompt(false, has_check, false);
+            assert!(p.contains("glob for file names"), "{p}");
         }
     }
 

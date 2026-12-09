@@ -26,7 +26,7 @@ fn dep_description_mentions(defs: &[crate::llm::ToolDef], name: &str) -> bool {
 #[test]
 fn dep_hint_in_tool_descriptions_only_with_deps() {
     let with = local_tool_defs(true);
-    for name in ["read_file", "list_dir", "grep"] {
+    for name in ["read_file", "list_dir", "grep", "glob"] {
         assert!(dep_description_mentions(&with, name), "{name}");
     }
     let without = serde_json::to_string(&local_tool_defs(false)).unwrap();

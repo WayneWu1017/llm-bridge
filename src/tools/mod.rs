@@ -1,10 +1,13 @@
 //! File tools the local model can call.
 
+pub mod glob;
 pub mod grep;
 pub mod read;
 pub mod write;
 
-use crate::sandbox::SandboxError;
+use std::path::Path;
+
+use crate::sandbox::{Sandbox, SandboxError};
 
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 32_000;
 pub const MAX_READ_LINES: usize = 400;
@@ -16,6 +19,8 @@ pub const MAX_MOVE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DEP_GREP_SECS: u64 = 10;
 /// `grep` cuts a matching line longer than this (minified bundles, lockfiles).
 pub const MAX_GREP_LINE_CHARS: usize = 300;
+/// `glob` lists at most this many files; the rest is left to `path` or a longer pattern.
+pub const MAX_GLOB_RESULTS: usize = 200;
 
 /// Errors are shown to the model as tool results, so messages say what to do next.
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +60,21 @@ pub fn truncate_output(s: String) -> String {
 /// True when the first 8 KiB contain a NUL byte.
 pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8192)].contains(&0)
+}
+
+/// The walk `grep`, `glob` and `list_dir` share: hidden files stay out except `.gitignore`
+/// itself, `.git` and the bridge dir are skipped, and inside a dependency the `.gitignore`
+/// rules do not apply. Callers may add their own settings on the result.
+pub(crate) fn project_walker(sb: &Sandbox, start: &Path, dep: bool) -> ignore::WalkBuilder {
+    let sb_filter = sb.clone();
+    let mut walk = ignore::WalkBuilder::new(start);
+    walk.hidden(false)
+        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()));
+    if dep {
+        // A dependency's own .gitignore says nothing about what the model should see.
+        walk.standard_filters(false);
+    }
+    walk
 }
 
 #[cfg(test)]
