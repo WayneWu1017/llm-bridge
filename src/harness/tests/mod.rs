@@ -15,6 +15,7 @@ mod files;
 mod history;
 mod limits;
 mod run_check;
+mod todo;
 
 struct Env {
     proj: tempfile::TempDir,

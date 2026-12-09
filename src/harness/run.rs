@@ -17,6 +17,7 @@ use crate::sandbox::Sandbox;
 use crate::store::{TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::truncate_output;
 
+use super::todo::Todo;
 use super::tools::{check_tool_def, local_tool_defs, tool_label};
 use super::{ACCOUNT_REQUEST, HarnessOutcome, NUDGE, TaskInput};
 use crate::verify::{VerifyResult, run_verify_cancellable};
@@ -84,6 +85,7 @@ pub async fn run_task(
         progress,
         stop: None,
         reminded: false,
+        todos: Vec::new(),
     };
     let started = Instant::now();
     let mut status = run.drive(backend, &input, limits, &cancel, started).await;
@@ -152,6 +154,8 @@ pub(super) struct Run {
     stop: Option<StopReason>,
     /// The near-limit reminder was already sent.
     reminded: bool,
+    /// The model's own checklist, replaced whole by every `todo_write` call.
+    pub(super) todos: Vec<Todo>,
 }
 
 /// How long the "what is left" turn may take; the task's own time budget is not used for it.

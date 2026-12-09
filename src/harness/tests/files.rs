@@ -14,6 +14,7 @@ fn local_tools_are_defined() {
             "create_file",
             "delete_file",
             "move_file",
+            "todo_write",
             "finish"
         ]
     );

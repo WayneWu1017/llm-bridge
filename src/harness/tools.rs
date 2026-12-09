@@ -11,6 +11,7 @@ use crate::tools::truncate_output;
 use crate::tools::write::{create_file, delete_file, edit_file_many, move_file};
 
 use super::run::Run;
+use super::todo::{parse_todos, render_todos};
 
 /// Definitions of the built-in file tools plus `finish`.
 pub fn local_tool_defs(has_deps: bool) -> Vec<ToolDef> {
@@ -92,6 +93,16 @@ pub fn local_tool_defs(has_deps: bool) -> Vec<ToolDef> {
             }, "required": ["from", "to"]}),
         ),
         def(
+            "todo_write",
+            "Keep a checklist for a task with 3 or more steps. Send the whole list every time; mark items pending, in_progress or completed and update it after each finished step. Do not use it for one- or two-step tasks.",
+            json!({"type": "object", "properties": {
+                "todos": {"type": "array", "items": {"type": "object", "properties": {
+                    "content": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                }, "required": ["content", "status"]}}
+            }, "required": ["todos"]}),
+        ),
+        def(
             "finish",
             "Call when the task is complete. The project's verify command may run afterwards.",
             json!({"type": "object", "properties": {
@@ -160,12 +171,19 @@ impl Run {
                 let (from, to) = (arg(&args, "from")?, arg(&args, "to")?);
                 move_file(&self.sb, &self.rec, from, to).map_err(|e| e.to_string())
             })(),
+            "todo_write" => match parse_todos(&args) {
+                Ok(parsed) => {
+                    self.todos = parsed;
+                    Ok(render_todos(&self.todos))
+                }
+                Err(e) => Err(e),
+            },
             other if codegraph::is_codegraph_tool(other) => match &self.codegraph {
                 Some(cg) => cg.call(other, args.clone()).await,
                 None => Err(format!("unknown tool '{other}'")),
             },
             other => Err(format!(
-                "unknown tool '{other}'; available: read_file, list_dir, grep, glob, edit_file, create_file, delete_file, move_file, finish"
+                "unknown tool '{other}'; available: read_file, list_dir, grep, glob, edit_file, create_file, delete_file, move_file, todo_write, finish"
             )),
         };
         match result {

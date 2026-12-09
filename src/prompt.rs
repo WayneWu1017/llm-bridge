@@ -45,6 +45,10 @@ Prefer them over grep when you know a symbol name: they return the symbol's sour
 without reading whole files.",
         );
     }
+    p.push_str(
+        "\n\nFor a task with three or more steps, write a checklist with todo_write \
+first and update it as you finish each step.",
+    );
     p
 }
 
@@ -86,6 +90,14 @@ mod tests {
         for has_check in [false, true] {
             let p = system_prompt(false, has_check, false);
             assert!(p.contains("with edits"), "{p}");
+        }
+    }
+
+    #[test]
+    fn prompt_mentions_todo_write() {
+        for has_check in [false, true] {
+            let p = system_prompt(false, has_check, false);
+            assert!(p.contains("todo_write"), "{p}");
         }
     }
 
