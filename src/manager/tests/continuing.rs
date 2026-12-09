@@ -5,6 +5,8 @@ use crate::manager::request::DEFAULT_CONTINUE;
 async fn continue_gave_up_task_to_success() {
     let b = Arc::new(ScriptedBackend::new(vec![
         tool_turn("read_file", json!({"path": "src/a.txt"})),
+        // Running out of tool calls costs one more, tool-less turn: it asks what is left.
+        text_turn("Done: read the file.\nNot done: the edit."),
         edit_turn("hello", "bye"),
         tool_turn("finish", json!({"summary": "done"})),
     ]));
@@ -21,17 +23,24 @@ async fn continue_gave_up_task_to_success() {
     let report = second.report.unwrap();
     assert!(report.contains("run: 2"), "{report}");
     assert_eq!(second.runs, 2);
-    // The second run's first request is the first run's conversation plus the instruction.
+    // Request 1 is the tool-less "what is left" turn that ended run 1; the second run's first
+    // request is the one after it: the first run's conversation plus the instruction, and
+    // without that extra question (it is never saved).
     let reqs = b.requests();
-    assert_eq!(&reqs[1][..reqs[0].len()], &reqs[0][..]);
+    assert_eq!(&reqs[2][..reqs[0].len()], &reqs[0][..]);
     assert_eq!(
-        reqs[1].len(),
+        reqs[2].len(),
         5,
         "history of run 1 (4 messages) + the instruction"
     );
     assert_eq!(
-        reqs[1].last().unwrap().content.as_deref(),
+        reqs[2].last().unwrap().content.as_deref(),
         Some(DEFAULT_CONTINUE)
+    );
+    assert!(
+        !reqs[2]
+            .iter()
+            .any(|m| m.content.as_deref() == Some(crate::harness::ACCOUNT_REQUEST))
     );
 }
 
@@ -169,7 +178,9 @@ async fn continue_after_delete_keeps_one_baseline() {
 async fn revert_after_two_continues_restores_the_original() {
     let e = env(Arc::new(ScriptedBackend::new(vec![
         edit_turn("hello", "one"),
+        text_turn("Done: first edit."),
         edit_turn("one", "two"),
+        text_turn("Done: second edit."),
         edit_turn("two", "three"),
         tool_turn("finish", json!({"summary": "done"})),
     ])));

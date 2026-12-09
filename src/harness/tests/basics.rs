@@ -120,7 +120,8 @@ async fn round_limit_gives_up() {
     l.max_tool_calls = 3;
     let out = run(&e, &b, None, l).await;
     assert_eq!(out.status, TaskStatus::GaveUp);
-    assert_eq!(b.requests().len(), 3);
+    // Three turns that used tools, then the tool-less one that asks what is left.
+    assert_eq!(b.requests().len(), 4);
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::codegraph::{self, CodegraphClient};
 use crate::config::Limits;
-use crate::llm::{ChatBackend, ChatMessage, ChatRequest, StreamPhase};
+use crate::llm::{ChatBackend, ChatMessage, ChatOutcome, ChatRequest, StreamPhase};
 use crate::progress::{Phase, ProgressSink};
 use crate::prompt::{system_prompt, task_message};
 use crate::report::{RunStats, VerifyContext, compute_changes, render};
@@ -18,7 +18,7 @@ use crate::store::{TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::truncate_output;
 
 use super::tools::{check_tool_def, local_tool_defs, tool_label};
-use super::{HarnessOutcome, NUDGE, TaskInput};
+use super::{ACCOUNT_REQUEST, HarnessOutcome, NUDGE, TaskInput};
 use crate::verify::{VerifyResult, run_verify_cancellable};
 
 #[allow(clippy::too_many_arguments)] // each is a distinct dependency of one task run
@@ -80,6 +80,7 @@ pub async fn run_task(
         },
         last_verify: None,
         note: String::new(),
+        account: String::new(),
         progress,
         stop: None,
         reminded: false,
@@ -116,6 +117,14 @@ pub async fn run_task(
     run.stats.elapsed = started.elapsed();
     let _ = run.rec.finalize();
     let changes = compute_changes(&run.sb, &run.rec.touched());
+    let note = if run.account.is_empty() {
+        run.note.clone()
+    } else {
+        format!(
+            "{}\nthe model's own account of the work (llm-bridge has not checked it):\n{}",
+            run.note, run.account
+        )
+    };
     let report = render(
         &input.id,
         status,
@@ -123,7 +132,7 @@ pub async fn run_task(
         run.last_verify.as_ref(),
         input.verify.as_deref(),
         &run.stats,
-        &run.note,
+        &note,
     );
     HarnessOutcome { status, report }
 }
@@ -137,11 +146,17 @@ pub(super) struct Run {
     stats: RunStats,
     last_verify: Option<VerifyResult>,
     note: String,
+    /// What the model says it finished and did not, asked for once when it ran out of tool calls.
+    account: String,
     progress: ProgressSink,
     stop: Option<StopReason>,
     /// The near-limit reminder was already sent.
     reminded: bool,
 }
+
+/// How long the "what is left" turn may take; the task's own time budget is not used for it.
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(120);
+const ACCOUNT_MAX_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopReason {
@@ -232,6 +247,9 @@ impl Run {
                     "stopped after {} tool calls without finishing",
                     self.stats.tool_calls
                 );
+                self.account = self
+                    .ask_what_is_left(backend, &messages, input, cancel)
+                    .await;
                 return TaskStatus::GaveUp;
             }
             if started.elapsed() >= budget {
@@ -270,19 +288,7 @@ impl Run {
                     return TaskStatus::Error;
                 }
             };
-            self.stats.model_turns += 1;
-            self.stats.peak_context = self.stats.peak_context.max(outcome.prompt_tokens);
-            self.stats.completion_tokens += outcome.completion_tokens;
-            self.stats.prompt_tokens += outcome.prompt_tokens;
-            if let Some(cached) = outcome.cache_n {
-                self.stats.cached_tokens += cached;
-                self.stats.cache_reported_turns += 1;
-            }
-            if let Some(r) = outcome.reasoning_tokens {
-                *self.stats.reasoning_tokens.get_or_insert(0) += r;
-            }
-            let context = outcome.prompt_tokens;
-            self.progress.update(|p| p.context_tokens = context);
+            self.count_turn(&outcome);
             let calls = outcome.message.tool_calls.clone().unwrap_or_default();
             messages.push(outcome.message);
 
@@ -380,6 +386,60 @@ impl Run {
             }
         }
         unreachable!("loop exits by return")
+    }
+
+    /// Add one answered model turn to the run's numbers.
+    fn count_turn(&mut self, outcome: &ChatOutcome) {
+        self.stats.model_turns += 1;
+        self.stats.peak_context = self.stats.peak_context.max(outcome.prompt_tokens);
+        self.stats.completion_tokens += outcome.completion_tokens;
+        self.stats.prompt_tokens += outcome.prompt_tokens;
+        if let Some(cached) = outcome.cache_n {
+            self.stats.cached_tokens += cached;
+            self.stats.cache_reported_turns += 1;
+        }
+        if let Some(r) = outcome.reasoning_tokens {
+            *self.stats.reasoning_tokens.get_or_insert(0) += r;
+        }
+        let context = outcome.prompt_tokens;
+        self.progress.update(|p| p.context_tokens = context);
+    }
+
+    /// One last turn without tools, so a task that ran out of tool calls says what it finished
+    /// and what it did not. Best effort: a failed or cancelled turn, or an empty answer, gives
+    /// "" and the report keeps only the plain note. The turn is not saved in the conversation.
+    async fn ask_what_is_left(
+        &mut self,
+        backend: &dyn ChatBackend,
+        messages: &[ChatMessage],
+        input: &TaskInput,
+        cancel: &CancellationToken,
+    ) -> String {
+        let mut asked = messages.to_vec();
+        asked.push(ChatMessage::user(ACCOUNT_REQUEST));
+        self.progress.update(|p| {
+            p.model_turns += 1;
+            p.phase = Phase::ModelThinking;
+            p.turn_output_tokens = 0;
+        });
+        let request = ChatRequest {
+            model: &input.model,
+            messages: &asked,
+            tools: &[],
+            reasoning_effort: input.reasoning_effort.as_deref(),
+            thinking_budget: input.thinking_budget,
+        };
+        let ignore = |_: StreamPhase| {};
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => return String::new(),
+            r = tokio::time::timeout(ACCOUNT_TIMEOUT, backend.chat(request, &ignore)) => match r {
+                Ok(Ok(o)) => o,
+                _ => return String::new(),
+            },
+        };
+        self.count_turn(&outcome);
+        let text = outcome.message.content.unwrap_or_default();
+        text.trim().chars().take(ACCOUNT_MAX_CHARS).collect()
     }
 
     async fn finish(
