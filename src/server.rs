@@ -265,7 +265,8 @@ impl Bridge {
         };
         let llm = self.manager.llm_config();
         ok(format!(
-            "local model: {}\n{}\ndefault model: {}\n{}\n{reach}\n{tasks}",
+            "llm-bridge: {}\nlocal model: {}\n{}\ndefault model: {}\n{}\n{reach}\n{tasks}",
+            crate::version::build_id(),
             self.llm.base_url(),
             llm.sends_line(),
             llm.model,

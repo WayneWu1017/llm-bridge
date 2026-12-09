@@ -3,7 +3,7 @@ use crate::config::{Limits, LlmConfig};
 use crate::progress::Phase;
 use crate::server_kind::ServerKind;
 use crate::store::TaskStatus;
-use crate::testing::{ScriptedBackend, git_project, tool_turn};
+use crate::testing::{ScriptedBackend, git_project, text_turn, tool_turn};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::time::Duration;

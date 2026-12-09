@@ -18,7 +18,106 @@ async fn task_tool_limit_is_used() {
     l.max_tool_calls = 2;
     let (out, _) = run_input(&e, &b, input(&e, None), l).await;
     assert_eq!(out.status, TaskStatus::GaveUp);
-    assert_eq!(b.requests().len(), 2);
+    // Two turns that used the tools, then the one tool-less turn that asks what is left.
+    assert_eq!(b.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn tool_limit_asks_what_is_done_and_what_is_not() {
+    let e = env();
+    let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+    let b = ScriptedBackend::new(vec![
+        read(),
+        read(),
+        text_turn("Done: read src/a.txt.\nNot done: the edit and the test."),
+    ]);
+    let mut l = limits();
+    l.max_tool_calls = 2;
+    let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+    assert_eq!(out.status, TaskStatus::GaveUp);
+    assert!(
+        out.report.contains(
+            "note: stopped after 2 tool calls without finishing\nthe model's own account of the work (llm-bridge has not checked it):\nDone: read src/a.txt.\nNot done: the edit and the test."
+        ),
+        "{}",
+        out.report
+    );
+    // The extra turn is counted like any other.
+    assert!(out.report.contains("3 model turns"), "{}", out.report);
+    let reqs = b.requests();
+    assert_eq!(reqs.len(), 3);
+    let ask = reqs[2].last().unwrap();
+    assert_eq!(ask.role, "user");
+    let text = ask.content.as_deref().unwrap();
+    assert!(
+        text.contains("Done:") && text.contains("Not done:"),
+        "{text}"
+    );
+    // No tools on that turn, so the model can only answer.
+    assert!(b.tool_names.lock().unwrap()[2].is_empty());
+    assert!(!b.tool_names.lock().unwrap()[0].is_empty());
+}
+
+#[tokio::test]
+async fn tool_limit_without_an_answer_keeps_the_plain_note() {
+    let e = env();
+    let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+    // The script ends after two turns, so the extra turn fails.
+    let b = ScriptedBackend::new(vec![read(), read()]);
+    let mut l = limits();
+    l.max_tool_calls = 2;
+    let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+    assert_eq!(out.status, TaskStatus::GaveUp);
+    assert!(
+        out.report
+            .contains("note: stopped after 2 tool calls without finishing"),
+        "{}",
+        out.report
+    );
+    assert!(!out.report.contains("own account"), "{}", out.report);
+    assert!(out.report.contains("2 model turns"), "{}", out.report);
+}
+
+#[tokio::test]
+async fn tool_limit_account_follows_the_verify_note() {
+    let e = env();
+    // A model that edited, ran out of calls, but whose code passes verify.
+    let b = ScriptedBackend::new(vec![
+        tool_turn(
+            "edit_file",
+            json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye"}),
+        ),
+        text_turn("Done: edited the file.\nNot done: nothing that I know of."),
+    ]);
+    let mut l = limits();
+    l.max_tool_calls = 1;
+    let (out, _) = run_input(&e, &b, input(&e, Some("exit 0")), l).await;
+    assert_eq!(out.status, TaskStatus::Success);
+    let note_at = out.report.find("note: stopped after 1 tool calls").unwrap();
+    let verify_at = out
+        .report
+        .find("verify passed, but the model never called finish")
+        .unwrap();
+    let account_at = out.report.find("the model's own account").unwrap();
+    assert!(
+        note_at < verify_at && verify_at < account_at,
+        "{}",
+        out.report
+    );
+}
+
+#[tokio::test]
+async fn time_limit_does_not_ask_for_an_account() {
+    let e = env();
+    let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+    let b = ScriptedBackend::new(vec![read(), text_turn("Done: nothing.")])
+        .with_delay(Duration::from_millis(1500));
+    let mut l = limits();
+    l.task_timeout_secs = 1;
+    let (out, _) = run_input(&e, &b, input(&e, None), l).await;
+    assert_eq!(out.status, TaskStatus::GaveUp);
+    assert!(!out.report.contains("own account"), "{}", out.report);
+    assert_eq!(b.requests().len(), 1);
 }
 
 #[test]

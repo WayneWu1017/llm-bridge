@@ -102,7 +102,7 @@ impl ServerKind {
                 reasoning_effort: true,
                 thinking_budget: true,
                 budget_field: BudgetField::ReasoningBudgetTokens,
-                // Per its docs the request's `model` picks the model; not yet tried through llm-bridge.
+                // The request's `model` picks the model (measured through llm-bridge on 2026-12-07).
                 model_switch: true,
                 status: "實測（2026-12-07）：reasoning_effort、reasoning_budget_tokens 與依任務換模型都已測",
                 note: "要換模型的話，每個模型都要寫進 basalt_config.json；Windows 上每次換模型都會重新載入",
