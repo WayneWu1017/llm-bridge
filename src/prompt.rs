@@ -6,10 +6,11 @@ pub fn system_prompt(has_codegraph: bool, has_check: bool, has_deps: bool) -> St
 You make the change described in the task by calling tools; you cannot run shell commands.
 
 How to work:
-1. Find the relevant code first. Read before you edit.
+1. Find the relevant code first (list_dir, glob for file names, grep for contents). Read before you edit.
 2. Edit with edit_file: old_text must be copied exactly from read_file output, \
 without the line-number prefix (the part before │), and must match exactly one place. \
-Include a few surrounding lines if the text is not unique.
+Include a few surrounding lines if the text is not unique. \
+Several changes in one file: use one edit_file call with edits.
 3. Keep changes minimal and focused on the task. Follow the existing code style. Do not reformat unrelated code.
 4. Use create_file only for files that do not exist yet. To remove or rename a file use delete_file or move_file; references are not updated, so grep for the old path and fix it afterwards.
 5. When the task is complete, call finish with a 2-4 sentence summary of what you changed \
@@ -44,6 +45,10 @@ Prefer them over grep when you know a symbol name: they return the symbol's sour
 without reading whole files.",
         );
     }
+    p.push_str(
+        "\n\nFor a task with three or more steps, write a checklist with todo_write \
+first and update it as you finish each step.",
+    );
     p
 }
 
@@ -69,6 +74,30 @@ mod tests {
             let p = system_prompt(false, has_check, false);
             assert!(p.contains("delete_file"), "{p}");
             assert!(p.contains("move_file"), "{p}");
+        }
+    }
+
+    #[test]
+    fn prompt_mentions_glob() {
+        for has_check in [false, true] {
+            let p = system_prompt(false, has_check, false);
+            assert!(p.contains("glob for file names"), "{p}");
+        }
+    }
+
+    #[test]
+    fn prompt_mentions_edit_file_edits() {
+        for has_check in [false, true] {
+            let p = system_prompt(false, has_check, false);
+            assert!(p.contains("with edits"), "{p}");
+        }
+    }
+
+    #[test]
+    fn prompt_mentions_todo_write() {
+        for has_check in [false, true] {
+            let p = system_prompt(false, has_check, false);
+            assert!(p.contains("todo_write"), "{p}");
         }
     }
 

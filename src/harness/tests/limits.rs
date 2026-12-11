@@ -123,16 +123,36 @@ async fn time_limit_does_not_ask_for_an_account() {
 #[test]
 fn limit_reminder_thresholds() {
     let min = |m: u64| Duration::from_secs(m * 60);
-    assert_eq!(limit_reminder(34, 40, min(1), min(30)), None);
-    let r = limit_reminder(35, 40, min(1), min(30)).unwrap();
+    assert_eq!(limit_reminder(34, 40, min(1), min(30), ""), None);
+    let r = limit_reminder(35, 40, min(1), min(30), "").unwrap();
     assert!(r.contains("Only 5 tool calls left"), "{r}");
-    let r = limit_reminder(0, 40, min(24), min(30)).unwrap();
+    let r = limit_reminder(0, 40, min(24), min(30), "").unwrap();
     assert!(r.contains("about 6 minutes"), "{r}");
-    assert_eq!(limit_reminder(0, 10, min(0), min(30)), None);
+    assert_eq!(limit_reminder(0, 10, min(0), min(30), ""), None);
     // No tool calls left means no further turn: nothing to remind about (and the
     // saved conversation of a continued task should not end on a stale warning).
-    assert_eq!(limit_reminder(40, 40, min(1), min(30)), None);
-    assert_eq!(limit_reminder(40, 40, min(29), min(30)), None);
+    assert_eq!(limit_reminder(40, 40, min(1), min(30), ""), None);
+    assert_eq!(limit_reminder(40, 40, min(29), min(30), ""), None);
+}
+
+#[test]
+fn limit_reminder_lists_unfinished_items() {
+    let min = |m: u64| Duration::from_secs(m * 60);
+    let r = limit_reminder(35, 40, min(1), min(30), "a; b").unwrap();
+    assert!(r.contains("Only 5 tool calls left"), "{r}");
+    assert!(r.ends_with("\nUnfinished: a; b"), "{r}");
+}
+
+#[test]
+fn limit_reminder_without_unfinished_is_unchanged() {
+    let min = |m: u64| Duration::from_secs(m * 60);
+    let r = limit_reminder(35, 40, min(1), min(30), "").unwrap();
+    assert!(!r.contains("Unfinished"), "{r}");
+    assert_eq!(
+        r,
+        "Only 5 tool calls left (about 29 minutes). \
+Stop exploring: make the remaining edits now and call finish."
+    );
 }
 
 #[tokio::test]

@@ -5,7 +5,10 @@ use grep_searcher::{BinaryDetection, SearcherBuilder, sinks};
 
 use std::time::{Duration, Instant};
 
-use super::{MAX_DEP_GREP_SECS, MAX_GREP_LINE_CHARS, ToolError, looks_binary, truncate_output};
+use super::{
+    MAX_DEP_GREP_SECS, MAX_GREP_LINE_CHARS, ToolError, looks_binary, project_walker,
+    truncate_output,
+};
 use crate::sandbox::{Readable, Sandbox};
 
 pub const MAX_GREP_MATCHES: usize = 100;
@@ -45,13 +48,7 @@ pub fn grep_with_limit(
             ));
         }
     };
-    let mut walk = ignore::WalkBuilder::new(&start);
-    let sb_filter = sb.clone();
-    walk.hidden(false)
-        .filter_entry(move |e| e.file_name() != ".git" && !sb_filter.is_bridge_dir(e.path()));
-    if dep {
-        walk.standard_filters(false);
-    }
+    let mut walk = project_walker(sb, &start, dep);
     let began = Instant::now();
     let mut timed_out = false;
     if let Some(g) = glob {

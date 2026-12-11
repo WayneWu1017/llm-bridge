@@ -186,3 +186,70 @@ async fn history_is_append_only() {
         assert_eq!(&next[..prev.len()], &prev[..]);
     }
 }
+
+/// A resumed run whose second run reads twice and runs out of calls again.
+async fn gave_up_again_after_resume(e: &Env, history: Vec<ChatMessage>) -> HarnessOutcome {
+    let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+    let b = ScriptedBackend::new(vec![read(), read(), text_turn("Done: nothing.")]);
+    let mut inp = input(e, None);
+    inp.resume = Some(Resume {
+        history,
+        instruction: "keep going".into(),
+        run: 2,
+        previous_status: TaskStatus::GaveUp,
+    });
+    let mut l = limits();
+    l.max_tool_calls = 2;
+    let (out, _) = run_input(e, &b, inp, l).await;
+    out
+}
+
+#[tokio::test]
+async fn continue_restores_the_todo_list_from_history() {
+    let e = env();
+    let list = json!({"todos": [
+        {"content": "first-step", "status": "completed"},
+        {"content": "second-step", "status": "in_progress"}
+    ]});
+    let b1 = ScriptedBackend::new(vec![
+        tool_turn("todo_write", list),
+        tool_turn("read_file", json!({"path": "src/a.txt"})),
+        text_turn("Done: nothing."),
+    ]);
+    let mut l = limits();
+    l.max_tool_calls = 2;
+    let (first, _) = run_input(&e, &b1, input(&e, None), l).await;
+    assert_eq!(first.status, TaskStatus::GaveUp, "{}", first.report);
+    let second = gave_up_again_after_resume(&e, saved(&e)).await;
+    assert_eq!(second.status, TaskStatus::GaveUp, "{}", second.report);
+    assert!(
+        second
+            .report
+            .contains("[x] first-step\n[>] second-step\n(1 of 2 done)"),
+        "{}",
+        second.report
+    );
+}
+
+#[tokio::test]
+async fn continue_skips_a_broken_todo_call() {
+    let e = env();
+    let b1 = ScriptedBackend::new(vec![
+        tool_turn(
+            "todo_write",
+            json!({"todos": [{"content": "good-step", "status": "pending"}]}),
+        ),
+        tool_turn(
+            "todo_write",
+            json!({"todos": [{"content": "bad-step", "status": "done"}]}),
+        ),
+        text_turn("Done: nothing."),
+    ]);
+    let mut l = limits();
+    l.max_tool_calls = 2;
+    let (first, _) = run_input(&e, &b1, input(&e, None), l).await;
+    assert_eq!(first.status, TaskStatus::GaveUp, "{}", first.report);
+    let second = gave_up_again_after_resume(&e, saved(&e)).await;
+    assert!(second.report.contains("[ ] good-step"), "{}", second.report);
+    assert!(!second.report.contains("bad-step"), "{}", second.report);
+}

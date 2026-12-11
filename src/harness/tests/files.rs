@@ -9,10 +9,12 @@ fn local_tools_are_defined() {
             "read_file",
             "list_dir",
             "grep",
+            "glob",
             "edit_file",
             "create_file",
             "delete_file",
             "move_file",
+            "todo_write",
             "finish"
         ]
     );
@@ -116,6 +118,107 @@ async fn bad_arguments_for_delete_and_move_are_reported_as_errors() {
     assert!(
         r2[1].starts_with("Error:") && r2[1].contains("to"),
         "{r2:?}"
+    );
+}
+
+#[tokio::test]
+async fn glob_through_the_loop() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![
+        tool_turn("glob", json!({"pattern": "*.txt"})),
+        tool_turn("finish", json!({"summary": "found the file"})),
+    ]);
+    let out = run(&e, &b, None, limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+    assert_eq!(tool_results(&b.requests()[1]), ["src/a.txt"]);
+}
+
+#[tokio::test]
+async fn edit_file_with_edits_through_the_loop() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![
+        tool_turn(
+            "edit_file",
+            json!({"path": "src/a.txt", "edits": [{"old_text": "hello", "new_text": "bye"}]}),
+        ),
+        tool_turn("finish", json!({"summary": "done"})),
+    ]);
+    let out = run(&e, &b, None, limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+    assert_eq!(
+        std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+        "bye\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_rejects_both_forms() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![
+        tool_turn(
+            "edit_file",
+            json!({"path": "src/a.txt", "old_text": "hello", "new_text": "bye",
+                   "edits": [{"old_text": "hello", "new_text": "bye"}]}),
+        ),
+        tool_turn("finish", json!({"summary": "done"})),
+    ]);
+    run(&e, &b, None, limits()).await;
+    let r1 = tool_results(&b.requests()[1]);
+    assert!(
+        r1[0].starts_with("Error:") && r1[0].contains("either old_text and new_text, or edits"),
+        "{r1:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_rejects_neither_form() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![
+        tool_turn("edit_file", json!({"path": "src/a.txt"})),
+        tool_turn("finish", json!({"summary": "done"})),
+    ]);
+    run(&e, &b, None, limits()).await;
+    let r1 = tool_results(&b.requests()[1]);
+    assert!(
+        r1[0].starts_with("Error:") && r1[0].contains("either old_text and new_text, or edits"),
+        "{r1:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_edits_must_be_a_list_of_text_pairs() {
+    let e = env();
+    let bad = [
+        json!({"path": "src/a.txt", "edits": "hello"}),
+        json!({"path": "src/a.txt", "edits": []}),
+        json!({"path": "src/a.txt", "edits": [{"old_text": "hello"}]}),
+        json!({"path": "src/a.txt", "edits": [{"old_text": 1, "new_text": "bye"}]}),
+    ];
+    let turns: Vec<_> = bad
+        .iter()
+        .map(|a| tool_turn("edit_file", a.clone()))
+        .chain(std::iter::once(tool_turn(
+            "finish",
+            json!({"summary": "done"}),
+        )))
+        .collect();
+    let b = ScriptedBackend::new(turns);
+    run(&e, &b, None, limits()).await;
+    let r1 = tool_results(&b.requests()[1]);
+    for (i, r) in r1.iter().enumerate() {
+        assert!(r.contains("edits"), "bad {i}: {r}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(e.proj.path().join("src/a.txt")).unwrap(),
+        "hello\n"
     );
 }
 
