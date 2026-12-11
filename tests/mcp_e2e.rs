@@ -513,3 +513,30 @@ async fn e2e_rejects_unknown_reasoning_level() {
     };
     assert!(rejected, "an unknown reasoning level must be refused");
 }
+
+#[tokio::test]
+async fn e2e_server_texts_tell_what_to_delegate() {
+    let h = start().await;
+    let info = h
+        .client
+        .peer_info()
+        .expect("initialized")
+        .instructions
+        .clone()
+        .unwrap();
+    for word in [
+        "a command can check it",
+        "needs_input",
+        "ask the user first",
+    ] {
+        assert!(info.contains(word), "{word}");
+    }
+    assert!(!info.contains("clear, local"), "{info}");
+    let tools = h.client.list_all_tools().await.unwrap();
+    let delegate = tools.iter().find(|t| t.name == "delegate_task").unwrap();
+    let description = delegate.description.as_deref().unwrap();
+    assert!(
+        description.contains("verify command can check"),
+        "{description}"
+    );
+}
