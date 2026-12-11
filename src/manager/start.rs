@@ -104,6 +104,7 @@ impl TaskManager {
             max_tool_calls,
             timeout_secs,
             resume: None,
+            context_window: None,
         };
         self.start(state, input);
         Ok(id)
@@ -219,6 +220,7 @@ set `model` in the llm-bridge config back to '{started_on}' and restart the clie
                 run: state.runs,
                 previous_status,
             }),
+            context_window: None,
         };
         self.start(state, input);
         Ok(id)
@@ -241,7 +243,7 @@ set `model` in the llm-bridge config back to '{started_on}' and restart the clie
 
     /// Queue the (already saved) task and run it in the background: heartbeat, waiting
     /// for the project's turn, the run itself, and publishing its end.
-    fn start(&self, state: TaskState, input: TaskInput) {
+    fn start(&self, state: TaskState, mut input: TaskInput) {
         let id = state.id.clone();
         let root = input.project_root.clone();
         let slot: Slot = Arc::new(Mutex::new(Persisted {
@@ -305,6 +307,18 @@ set `model` in the llm-bridge config back to '{started_on}' and restart the clie
             let worker = inner.clone();
             let log_path = inner.log_dir.join(format!("{}.jsonl", state.id));
             let run = tokio::spawn(async move {
+                // Learn the model's context window: the configured one, or a quick
+                // question to the server; anything unavailable leaves it unknown.
+                input.context_window = Some(worker.config.llm.context_length);
+                if input.context_window == Some(0) {
+                    input.context_window = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        worker.backend.context_length(&input.model),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                }
                 let codegraph = worker.pool.get(&root).await;
                 run_task(
                     &*worker.backend,

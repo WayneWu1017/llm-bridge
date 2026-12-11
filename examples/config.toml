@@ -16,6 +16,7 @@ api_key = ""                              # sent as a Bearer token when not empt
 # "" = do not send the field (for servers that reject it). A task can override it.
 reasoning_effort = "medium"
 # thinking_budget = 4096   # per-turn cap on thinking tokens, sent with low/medium only; 0 = never
+# context_length = 0   # the model's context window in tokens; 0 = ask the server (/models)
 # Override what the server kind sends (not set = follow the kind: Strata yes, others no).
 # Turn one on after you have tested that your server accepts it.
 # send_reasoning_effort = true

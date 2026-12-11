@@ -55,6 +55,7 @@ fn input(e: &Env, verify: Option<&str>) -> TaskInput {
         max_tool_calls: 40,
         timeout_secs: 60,
         resume: None,
+        context_window: None,
     }
 }
 

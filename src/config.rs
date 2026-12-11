@@ -35,6 +35,8 @@ pub struct LlmConfig {
     pub send_thinking_budget: Option<bool>,
     /// Overrides the server kind's table: allow `delegate_task` to name another model (true) or never (false).
     pub model_switch: Option<bool>,
+    /// The model's context window in tokens; 0 = ask the server.
+    pub context_length: u64,
 }
 
 impl LlmConfig {
@@ -119,6 +121,7 @@ impl Default for LlmConfig {
             send_reasoning_effort: None,
             send_thinking_budget: None,
             model_switch: None,
+            context_length: 0,
         }
     }
 }

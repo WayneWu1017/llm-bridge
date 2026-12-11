@@ -134,6 +134,32 @@ pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<ChatOutcome, LlmErr
 pub type ModelsFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<String>, LlmError>> + Send + 'a>>;
 
+pub type ContextFuture<'a> = Pin<Box<dyn Future<Output = Option<u64>> + Send + 'a>>;
+
+/// The context window from a `GET /models` response body `{"data":[{...}]}`.
+///
+/// Per entry the window is the first of `context_length`, `meta.n_ctx`, `max_model_len`.
+/// The entry with `id == model` is used; if none matches and the list holds exactly one
+/// entry, that one is used; otherwise None. Invalid JSON gives None.
+pub fn context_length_of(body: &[u8], model: &str) -> Option<u64> {
+    let list: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let data = list.get("data")?.as_array()?;
+    let entry = data
+        .iter()
+        .find(|e| e.get("id").and_then(|i| i.as_str()) == Some(model))
+        .or_else(|| if data.len() == 1 { data.first() } else { None })?;
+    entry
+        .get("context_length")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            entry
+                .get("meta")
+                .and_then(|m| m.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+        })
+        .or_else(|| entry.get("max_model_len").and_then(|v| v.as_u64()))
+}
+
 /// Anything that can run one chat completion. Object-safe so tasks can hold `Arc<dyn ChatBackend>`.
 pub trait ChatBackend: Send + Sync {
     fn chat<'a>(&'a self, req: ChatRequest<'a>, progress: ProgressFn<'a>) -> ChatFuture<'a>;
@@ -145,5 +171,10 @@ pub trait ChatBackend: Send + Sync {
                 "this backend cannot list models".into(),
             ))
         })
+    }
+
+    /// The model's context window in tokens, learned from the server; None = unknown.
+    fn context_length<'a>(&'a self, _model: &'a str) -> ContextFuture<'a> {
+        Box::pin(async { None })
     }
 }

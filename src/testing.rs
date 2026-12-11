@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::llm::{
-    ChatBackend, ChatFuture, ChatMessage, ChatOutcome, ChatRequest, FunctionCall, LlmError,
-    ModelsFuture, ProgressFn, StreamPhase, ToolCall,
+    ChatBackend, ChatFuture, ChatMessage, ChatOutcome, ChatRequest, ContextFuture, FunctionCall,
+    LlmError, ModelsFuture, ProgressFn, StreamPhase, ToolCall,
 };
 
 static CALL_ID: AtomicUsize = AtomicUsize::new(0);
@@ -110,6 +110,8 @@ pub struct ScriptedBackend {
     pub models_used: Mutex<Vec<String>>,
     /// What `models()` answers; None = it fails.
     model_list: Mutex<Option<Vec<String>>>,
+    /// What `context_length()` answers; None = unknown.
+    context_length: Option<u64>,
     /// How many times `models()` was called.
     pub models_calls: AtomicUsize,
     /// Sleep before answering each call.
@@ -129,6 +131,12 @@ impl ScriptedBackend {
 
     pub fn with_models(self, models: Vec<String>) -> Self {
         *self.model_list.lock().unwrap() = Some(models);
+        self
+    }
+
+    /// Make `context_length()` answer `n` (None when unset).
+    pub fn with_context_length(mut self, n: u64) -> Self {
+        self.context_length = Some(n);
         self
     }
 
@@ -157,6 +165,10 @@ impl ChatBackend for ScriptedBackend {
                 .clone()
                 .ok_or_else(|| LlmError::BadResponse("no model list in this script".into()))
         })
+    }
+
+    fn context_length<'a>(&'a self, _model: &'a str) -> ContextFuture<'a> {
+        Box::pin(async move { self.context_length })
     }
 
     /// Reports one `Thinking` and one `Writing` delta per call, like a short streamed answer.

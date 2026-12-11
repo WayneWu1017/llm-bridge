@@ -577,3 +577,31 @@ fn tool_result_message_shape() {
         serde_json::json!({"role": "tool", "content": "ok", "tool_call_id": "call_a"})
     );
 }
+
+#[test]
+fn context_length_of_reads_the_known_fields() {
+    let of = |body: &str| context_length_of(body.as_bytes(), "a");
+    assert_eq!(
+        of(r#"{"data":[{"id":"a","context_length":262144,"meta":{"n_ctx":1}}]}"#),
+        Some(262144)
+    );
+    assert_eq!(
+        of(r#"{"data":[{"id":"a","meta":{"n_ctx":32768}}]}"#),
+        Some(32768)
+    );
+    assert_eq!(
+        of(r#"{"data":[{"id":"a","max_model_len":8192}]}"#),
+        Some(8192)
+    );
+    // A single-model server may name its model by file path.
+    assert_eq!(
+        of(r#"{"data":[{"id":"/m/x.gguf","context_length":4096}]}"#),
+        Some(4096)
+    );
+    assert_eq!(
+        of(r#"{"data":[{"id":"b","context_length":1},{"id":"c","context_length":2}]}"#),
+        None
+    );
+    assert_eq!(of(r#"{"data":[{"id":"a"}]}"#), None);
+    assert_eq!(of("not json"), None);
+}
