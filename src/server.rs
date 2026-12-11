@@ -87,6 +87,8 @@ pub struct ContinueParams {
     /// Task id from delegate_task.
     pub task_id: String,
     /// What to do next, e.g. "also handle the empty list" (default: finish the task).
+    /// Also how you answer a task that ended needs_input: pass the answer as instruction
+    /// (required then).
     #[serde(default)]
     pub instruction: Option<String>,
     /// Tool calls for this run (default: same as the task's last run; at most the server's limit).
@@ -141,7 +143,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Delegate a coding task to the local model. It reads the repo, edits files directly, runs the verify command and returns a compact report (status, changed files, verify result, note). Returns 'running' with a task id if not done within wait_secs."
+        description = "Delegate a coding task to the local model. It reads the repo, edits files directly, runs the verify command and returns a compact report (status, changed files, verify result, note). The task can also end needs_input, carrying a question for you; answer it with continue_task. Returns 'running' with a task id if not done within wait_secs."
     )]
     async fn delegate_task(
         &self,
@@ -165,7 +167,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Resume a finished task from where it stopped: same task id, keeps the files it changed and what the local model already read. Use it after gave_up or verify_failed when the changes head the right way, or to ask for a follow-up change after success. Returns 'running' with the task id if not done within wait_secs."
+        description = "Resume a finished task from where it stopped: same task id, keeps the files it changed and what the local model already read. Use it after gave_up or verify_failed when the changes head the right way, or to ask for a follow-up change after success. Also how you answer a task that ended needs_input: pass the answer as instruction (required then). Returns 'running' with the task id if not done within wait_secs."
     )]
     async fn continue_task(
         &self,

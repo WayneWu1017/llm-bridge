@@ -245,3 +245,50 @@ async fn continue_is_refused_when_another_session_claimed_the_run() {
     let err = e.mgr.continue_task(cont(&id, None)).await.unwrap_err();
     assert!(err.contains("already being continued"), "{err}");
 }
+
+#[tokio::test]
+async fn answering_a_question_continues_the_task() {
+    let b = Arc::new(ScriptedBackend::new(vec![
+        tool_turn("ask_cloud", json!({"question": "which?"})),
+        tool_turn("finish", json!({"summary": "ok"})),
+    ]));
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::NeedsInput
+    );
+    let answer = |instruction: Option<&str>| ContinueRequest {
+        task_id: id.clone(),
+        instruction: instruction.map(String::from),
+        extra_tool_calls: None,
+    };
+    for blank in [None, Some("  ")] {
+        let err = e.mgr.continue_task(answer(blank)).await.unwrap_err();
+        assert!(err.contains("waiting for an answer"), "{err}");
+    }
+    assert_eq!(
+        e.mgr.wait(&id, 0).await.unwrap().status,
+        TaskStatus::NeedsInput
+    );
+    e.mgr.continue_task(answer(Some("use A"))).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    let sent = b
+        .requests()
+        .last()
+        .unwrap()
+        .last()
+        .unwrap()
+        .content
+        .clone()
+        .unwrap();
+    assert!(
+        sent.starts_with("Answer to your question:\nuse A"),
+        "{sent}"
+    );
+    assert!(sent.contains("re-read"), "{sent}");
+}
