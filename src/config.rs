@@ -385,6 +385,7 @@ thinking_budget = 0\n",
         let c = Config::load_from(&dir.path().join("none.toml")).unwrap();
         assert_eq!(c.limits.max_check_calls, 6);
         assert_eq!(c.limits.check_timeout_secs, 300);
+        assert_eq!(c.limits.max_questions, 1);
     }
 
     #[test]
@@ -408,11 +409,13 @@ thinking_budget = 0\n",
             &p,
             "[limits]
 max_tool_calls = 10
+max_questions = 0
 ",
         )
         .unwrap();
         let c = Config::load_from(&p).unwrap();
         assert_eq!(c.limits.max_tool_calls, 10);
+        assert_eq!(c.limits.max_questions, 0);
         assert_eq!(c.limits.max_check_calls, 6);
         assert_eq!(c.limits.check_timeout_secs, 300);
     }

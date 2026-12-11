@@ -339,3 +339,28 @@ async fn an_answer_lost_in_the_queue_is_asked_for_again() {
             .starts_with("Answer to your question:\nuse A")
     );
 }
+
+#[tokio::test]
+async fn a_paused_task_is_listed_until_it_is_answered() {
+    let b = Arc::new(ScriptedBackend::new(vec![
+        tool_turn("ask_cloud", json!({"question": "which?"})),
+        tool_turn("finish", json!({"summary": "ok"})),
+    ]));
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    e.mgr.wait(&id, 5).await.unwrap();
+    let paused: Vec<String> = e.mgr.paused().into_iter().map(|s| s.id).collect();
+    assert_eq!(paused, std::slice::from_ref(&id));
+    assert!(e.mgr.active().is_empty());
+    e.mgr
+        .continue_task(ContinueRequest {
+            task_id: id.clone(),
+            instruction: Some("use A".into()),
+            extra_tool_calls: None,
+        })
+        .await
+        .unwrap();
+    e.mgr.wait(&id, 5).await.unwrap();
+    assert!(e.mgr.paused().is_empty());
+}

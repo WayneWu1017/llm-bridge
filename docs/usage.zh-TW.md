@@ -199,7 +199,7 @@ tool_timeout_sec = 120
 | `await_task` | 繼續等一個任務，用長輪詢（最多 50 秒） |
 | `cancel_task` | 中止任務，最多等 10 秒讓它收尾，已經做的修改會保留。任務已經結束時會回傳它實際的狀態 |
 | `revert_task` | 還原任務改過的檔案。任務結束後又被別人改過的檔案會跳過，加 `force=true` 才覆蓋 |
-| `bridge_status` | 檢查 Strata 連不連得上，並列出執行中的任務和各自的進度 |
+| `bridge_status` | 檢查 Strata 連不連得上，列出執行中的任務和各自的進度，以及這個 session 裡等你回答（`needs_input`）的任務 |
 
 任務還在跑的時候，回傳的文字會附上進度：
 

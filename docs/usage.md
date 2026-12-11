@@ -199,7 +199,7 @@ tool_timeout_sec = 120
 | `await_task` | Keep waiting for a task, by long polling (up to 50 seconds) |
 | `cancel_task` | Stop a task, waiting up to 10 seconds for it to wrap up; changes already made are kept. If the task has already ended, its actual status is returned |
 | `revert_task` | Restore the files a task changed. Files modified by someone else after the task ended are skipped; add `force=true` to overwrite them |
-| `bridge_status` | Check that the model server is reachable and list running tasks with their progress |
+| `bridge_status` | Check that the model server is reachable, list running tasks with their progress, and list this session's tasks that wait for an answer (`needs_input`) |
 
 While a task is running, the returned text includes its progress:
 

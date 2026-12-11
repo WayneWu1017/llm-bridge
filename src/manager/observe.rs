@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::progress::Progress;
-use crate::store::{RevertReport, StaleWatch, TaskState, is_stale, now_secs};
+use crate::store::{RevertReport, StaleWatch, TaskState, TaskStatus, is_stale, now_secs};
 
 use super::*;
 
@@ -99,6 +99,25 @@ impl TaskManager {
                 s.progress = Some(h.progress.borrow().clone());
                 s
             })
+            .collect()
+    }
+
+    /// Tasks of this session that wait for an answer to their question, so a caller that
+    /// lost the task id can still find it.
+    pub fn paused(&self) -> Vec<TaskState> {
+        let ids: Vec<String> = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, h)| h.state.borrow().status == TaskStatus::NeedsInput)
+            .map(|(id, _)| id.clone())
+            .collect();
+        // Read again: another session may have answered one since.
+        ids.iter()
+            .filter_map(|id| self.current_state(id).ok())
+            .filter(|s| s.status == TaskStatus::NeedsInput)
             .collect()
     }
 

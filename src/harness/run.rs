@@ -189,7 +189,8 @@ pub(super) struct Run {
     questions_asked: u32,
 }
 
-/// The tool result of an accepted `ask_cloud` call; `questions_in` counts these.
+/// The tool result of an accepted `ask_cloud` call. Saved conversations are read back by this
+/// exact text (`questions_in`, `awaits_answer`): changing it forgets the questions of old tasks.
 const QUESTION_SENT: &str =
     "Question sent. The task pauses now; the answer arrives in the next message.";
 const MAX_QUESTION_CHARS: usize = 1000;

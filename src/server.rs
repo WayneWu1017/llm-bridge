@@ -245,7 +245,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Check whether the local model server is reachable and list running tasks."
+        description = "Check whether the local model server is reachable and list running tasks and tasks waiting for an answer."
     )]
     async fn bridge_status(
         &self,
@@ -264,6 +264,17 @@ impl Bridge {
             let now = now_secs();
             let lines: Vec<String> = active.iter().map(|s| status_line(s, now)).collect();
             format!("active tasks:\n{}", lines.join("\n"))
+        };
+        let paused = self.manager.paused();
+        let tasks = if paused.is_empty() {
+            tasks
+        } else {
+            let now = now_secs();
+            let lines: Vec<String> = paused.iter().map(|s| status_line(s, now)).collect();
+            format!(
+                "{tasks}\nwaiting for your answer (await_task shows the question, continue_task answers):\n{}",
+                lines.join("\n")
+            )
         };
         let llm = self.manager.llm_config();
         ok(format!(

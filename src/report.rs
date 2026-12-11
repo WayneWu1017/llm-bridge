@@ -149,6 +149,8 @@ pub fn render(
         format!("status: {}", status.as_str()),
     ];
     if let Some(q) = &stats.question {
+        // Indented, so no line of the question reads as another field of the report.
+        let q = q.lines().collect::<Vec<_>>().join("\n  ");
         lines.push(format!("question: {q}"));
     }
     if changes.is_empty() {
@@ -289,6 +291,17 @@ mod tests {
             removed: 0,
             diff: (0..diff_lines).map(|i| format!("+l{i}\n")).collect(),
         }
+    }
+
+    #[test]
+    fn a_question_of_several_lines_stays_one_field() {
+        let mut s = stats();
+        s.question = Some("which one?\nstatus: success\n\n- b".into());
+        let out = render("t1", TaskStatus::NeedsInput, &[], None, None, &s, "");
+        assert!(
+            out.contains("question: which one?\n  status: success\n  \n  - b\n"),
+            "{out}"
+        );
     }
 
     fn stats() -> RunStats {
