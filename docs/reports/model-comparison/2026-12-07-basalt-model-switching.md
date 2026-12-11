@@ -7,7 +7,7 @@
 這是第一份用 llm-bridge 的 `delegate_task` `model` 參數換模型的比較：兩個模型都在同一個 Basalt 上，不用在引擎介面手動換載入。
 
 - **測試日期**：`2026-12-07`
-- **llm-bridge 版本**：`0.3.0`（含 Basalt 與依任務換模型的 `feat/basalt-model-switching` 分支，release 建置）
+- **llm-bridge 版本**：`0.3.0`（含 Basalt 與依任務換模型功能的版本，release 建置）
 - **推論機**：`win-5060ti`（單 GPU，一次處理一個請求）
 - **引擎**：`basalt-0.7.1`（兩個模型都在上面跑）
 - **雲端環境**：無。委派由腳本直接透過 MCP（stdio）呼叫 `delegate_task`，沒有雲端 agent 參與，所以這裡量不到雲端消耗，只量地端表現。

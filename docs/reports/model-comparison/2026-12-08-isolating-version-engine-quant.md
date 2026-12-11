@@ -11,7 +11,7 @@
 3. **Strata 用的同一份 `GSQ-RCO-IQ3_S` 權重放到 Basalt 上**：用 Basalt 的轉換器把 Strata 的 GGUF 轉成 `.basalt`，`--verify` 逐張量比對 `1224` 個張量，`0` 個不同。這組讓「量化配方」不再是變數，剩下的差別是引擎（與引擎的設定）。
 
 - **測試日期**：`2026-12-07`～`2026-12-08`
-- **llm-bridge 版本**：`0.3.0`（PR #29 的最終內容，與合併後的 `main` 相同，release 建置）
+- **llm-bridge 版本**：`0.3.0`（含 Basalt 支援的版本，release 建置）
 - **推論機**：`win-5060ti`（單 GPU，一次處理一個請求）
 - **引擎**：`strata`（兩個模型都是使用者在桌面程式手動換載）、`basalt-0.7.1`；§2.7 只重測任務 A 用的是 `basalt-0.7.1-effortend`（`basalt-0.7.1` 加本機 patch，見[推論機台規格對照表](../hardware-profiles.md)），模型設定代號 `flash-next-gsq-effortend`
 - **雲端環境**：無。委派由腳本直接透過 MCP（stdio）呼叫 `delegate_task`，沒有雲端 agent 參與，所以這裡量不到雲端消耗，只量地端表現。
