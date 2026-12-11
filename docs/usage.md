@@ -207,7 +207,7 @@ While a task is running, the returned text includes its progress:
 task: 01a2...
 status: running
 now: model thinking (2.1k tokens this turn)
-progress: turn 18, tool calls 23/40, verify 1/3, 6m12s of 30m00s
+progress: turn 18, tool calls 23/120, verify 1/3, 6m12s of 60m00s
 context: 46.3k tokens
 last tool: edit_file src/parser.rs
 To wait without polling, run `llm-bridge wait 01a2...` as a background command ...
@@ -220,7 +220,7 @@ task: 019ad3...
 status: success
 changed: src/lib.rs (+18 -3)
 verify: `cargo test --quiet` passed
-work: 8 model turns, 9/40 tool calls, 1/3 verify attempts, 1m05s
+work: 8 model turns, 9/120 tool calls, 1/3 verify attempts, 1m05s
 local model: iq3_s (strata), reasoning medium, peak context 7.2k tokens, output 2.4k tokens (reasoning 1.1k)
 note: parse_percent now returns Result ...
 ```

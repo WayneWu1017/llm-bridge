@@ -43,12 +43,12 @@ pub struct DelegateParams {
     /// other than the default on a server that cannot switch returns an error.
     #[serde(default)]
     pub model: Option<String>,
-    /// Tool-call budget for this task (default and maximum: the server's limit, 40).
+    /// Tool-call budget for this task (default and maximum: the server's limit, 120).
     /// 15 for a change in one file; 30-40 when several files are involved or it has to read
     /// a few files first. A budget that is too small only ends the task early.
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
-    /// Time limit for this task in seconds (60 up to the server's limit, default 1800).
+    /// Time limit for this task in seconds (60 up to the server's limit, default 3600).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }

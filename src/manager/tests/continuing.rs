@@ -130,8 +130,14 @@ async fn continue_finished_task_of_another_process() {
 
 #[tokio::test]
 async fn continue_clamps_extra_tool_calls() {
-    let reads: Vec<_> = (0..60)
-        .map(|_| tool_turn("read_file", json!({"path": "src/a.txt"})))
+    // Distinct arguments, so these are not "the same call" over and over.
+    let reads: Vec<_> = (0..130)
+        .map(|i| {
+            tool_turn(
+                "read_file",
+                json!({"path": "src/a.txt", "start_line": i + 1}),
+            )
+        })
         .collect();
     let e = env(Arc::new(ScriptedBackend::new(reads)));
     let p = git_project();
@@ -140,7 +146,7 @@ async fn continue_clamps_extra_tool_calls() {
     e.mgr.continue_task(cont(&id, Some(1000))).await.unwrap();
     let s = e.mgr.wait(&id, 20).await.unwrap();
     let report = s.report.unwrap();
-    assert!(report.contains("40/40 tool calls"), "{report}");
+    assert!(report.contains("120/120 tool calls"), "{report}");
 }
 
 /// A delete in run 1 and a continue: revert still goes back to the original file.
