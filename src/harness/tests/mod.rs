@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 mod basics;
 mod deps;
 mod files;
+mod guard;
 mod history;
 mod limits;
 mod run_check;
@@ -54,6 +55,7 @@ fn input(e: &Env, verify: Option<&str>) -> TaskInput {
         max_tool_calls: 40,
         timeout_secs: 60,
         resume: None,
+        context_window: None,
     }
 }
 

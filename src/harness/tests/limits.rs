@@ -158,13 +158,14 @@ Stop exploring: make the remaining edits now and call finish."
 #[tokio::test]
 async fn reminder_appended_once_and_history_append_only() {
     let e = env();
-    let read = || tool_turn("read_file", json!({"path": "src/a.txt"}));
+    // Distinct arguments: five identical reads would trip the repeat guard.
+    let read = |n: u32| tool_turn("read_file", json!({"path": "src/a.txt", "start_line": n}));
     let b = ScriptedBackend::new(vec![
-        read(),
-        read(),
-        read(),
-        read(),
-        read(),
+        read(1),
+        read(2),
+        read(3),
+        read(4),
+        read(5),
         tool_turn("finish", json!({"summary": "x"})),
     ]);
     let mut l = limits();

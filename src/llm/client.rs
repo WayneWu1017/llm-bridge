@@ -102,6 +102,14 @@ impl LlmClient {
         Ok(list.data.into_iter().map(|m| m.id).collect())
     }
 
+    /// The model's context window from `GET /models`; any error or gap gives None.
+    pub async fn fetch_context_length(&self, model: &str) -> Option<u64> {
+        let req = self.auth(self.http.get(format!("{}/models", self.base_url)));
+        let resp = self.start(req).await.ok()?;
+        let body = self.read_all(resp).await.ok()?;
+        context_length_of(&body, model)
+    }
+
     async fn complete(
         &self,
         req: ChatRequest<'_>,
@@ -249,5 +257,9 @@ impl ChatBackend for LlmClient {
 
     fn models<'a>(&'a self) -> ModelsFuture<'a> {
         Box::pin(self.list_models())
+    }
+
+    fn context_length<'a>(&'a self, model: &'a str) -> ContextFuture<'a> {
+        Box::pin(self.fetch_context_length(model))
     }
 }

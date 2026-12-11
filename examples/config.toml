@@ -16,6 +16,7 @@ api_key = ""                              # sent as a Bearer token when not empt
 # "" = do not send the field (for servers that reject it). A task can override it.
 reasoning_effort = "medium"
 # thinking_budget = 4096   # per-turn cap on thinking tokens, sent with low/medium only; 0 = never
+# context_length = 0   # the model's context window in tokens; 0 = ask the server (/models)
 # Override what the server kind sends (not set = follow the kind: Strata yes, others no).
 # Turn one on after you have tested that your server accepts it.
 # send_reasoning_effort = true
@@ -24,11 +25,11 @@ reasoning_effort = "medium"
 # model_switch = true
 
 [limits]
-max_tool_calls = 40         # tool calls per task before giving up (old name: max_tool_rounds)
+max_tool_calls = 120        # tool calls per task before giving up (old name: max_tool_rounds)
 max_verify_attempts = 3     # verify runs per task (failures are fed back to the model)
 max_check_calls = 6         # run_check calls per task (the model's mid-task quick check)
 check_timeout_secs = 300    # one run_check; also capped by the time the task has left
-task_timeout_secs = 1800    # whole task, including queueing behind other tasks
+task_timeout_secs = 3600    # one run of a task; time spent queued behind other tasks does not count
 request_timeout_secs = 600  # give up when the model sends nothing for this long (answers stream, so long ones are fine)
 
 [codegraph]

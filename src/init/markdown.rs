@@ -18,7 +18,7 @@ pub fn guidance() -> String {
         "- **One task, not two.** Do not split test and implementation into two delegations (red, then green) unless you must inspect the failing state. Hand over both together with a `max_tool_calls` large enough to finish.",
         "- Write `task` with a clear definition of done, and list the files or symbols you already know in `files`.",
         "- Keep for yourself: clarifying requirements, architecture and design decisions, large cross-cutting changes, judgment calls, and the final review.",
-        "- Size each task: pass `reasoning: \"low\"` for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`. Set `max_tool_calls` to 15 for a change in a single file, and 30–40 (the default is 40) when several files are involved or it has to read a few files before editing.",
+        "- Size each task: pass `reasoning: \"low\"` for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`. Leave `max_tool_calls` unset for anything that touches several files: the limit is 120 by default and a task that gets stuck is stopped early. Set 30 for a change in a single file.",
         "- If the result says `status: running`, wait without polling: run `llm-bridge wait <task_id>` as a background command, from the project directory. It prints the final report when the task ends. Delegated several independent tasks? Start them all first, then wait for all of them with one command: `llm-bridge wait <id1> <id2> ...`.",
         "  - Claude Code: Bash tool with `run_in_background: true`; you are notified when it exits.",
         "  - Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, run from the project directory, then end your turn; you are woken when it exits.",
@@ -235,7 +235,7 @@ mod tests {
             "max_tool_calls",
             "llm-bridge wait <id1> <id2>",
             "continue_task",
-            "30–40",
+            "Leave `max_tool_calls` unset",
             "Do not delegate small edits",
             "One task, not two",
         ] {

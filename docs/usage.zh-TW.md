@@ -207,7 +207,7 @@ tool_timeout_sec = 120
 task: 01a2...
 status: running
 now: model thinking (2.1k tokens this turn)
-progress: turn 18, tool calls 23/40, verify 1/3, 6m12s of 30m00s
+progress: turn 18, tool calls 23/120, verify 1/3, 6m12s of 60m00s
 context: 46.3k tokens
 last tool: edit_file src/parser.rs
 To wait without polling, run `llm-bridge wait 01a2...` as a background command ...
@@ -220,7 +220,7 @@ task: 019ad3...
 status: success
 changed: src/lib.rs (+18 -3)
 verify: `cargo test --quiet` passed
-work: 8 model turns, 9/40 tool calls, 1/3 verify attempts, 1m05s
+work: 8 model turns, 9/120 tool calls, 1/3 verify attempts, 1m05s
 local model: iq3_s (strata), reasoning medium, peak context 7.2k tokens, output 2.4k tokens (reasoning 1.1k)
 note: parse_percent now returns Result ...
 ```
@@ -228,6 +228,8 @@ note: parse_percent now returns Result ...
 - 報告的 `changed:` 會標出新檔與被刪的檔：`src/new.rs (new, +40)`、`src/old.rs (deleted, -30)`。搬檔會顯示成一個 `deleted` 加一個 `new`。
 - 剩下的 tool calls 或時間不多時，地端模型會收到一次提醒，要它停止探索、盡快收尾。
 - tool calls 用完時，只要有改檔，llm-bridge 仍會跑一次 verify，這時報告會寫 `(run after the tool-call limit)`。verify 通過就回報 `success`，並在 `note` 註明模型沒有自己呼叫 finish、內容可能不完整，要對照 diff 檢查；verify 沒過仍是 `gave_up`。因為時間到而停止時則不跑 verify。
+- 第 3 次出現完全相同的呼叫（同一個工具、同一組參數、同一個結果，中間沒有任何檔案變動）時，模型會收到一次提醒，要它換個做法；第 5 次則直接停止任務，回報 `gave_up`。
+- 對話用到模型 context window 的 75% 時，模型會收到一次提醒，要它盡快收尾；到 90% 時任務直接停止，回報 `gave_up`，不應再繼續（應把剩下的工作委派成新任務）。context window 取自 `[llm] context_length`，否則取自伺服器的 `/models`；兩者都拿不到時就沒有這個守護。報告裡的 `peak context X of Y tokens` 就是它用的上限。如果你的 server 回報的是多個 slot 共用的總量（llama.cpp 的 `--parallel`），請自己填 `context_length`。
 - `local model:` 那一行最後的 `prompt computed … (cache hit …%)` 是地端 GPU 實際算了多少 prompt，以及 prefix cache 的命中率。只要有任何一輪沒回報 cache 資訊就整段省略。
 - 超過 256 KiB 的檔案，`read_file` 沒給 `start_line` / `end_line` 就會拒絕，並叫模型先用 `grep` 找位置。`grep` 的命中行超過 300 字元會截斷。`node_modules` 不擋（有些框架的文件就放在裡面）。
 
@@ -251,7 +253,7 @@ note: parse_percent now returns Result ...
 
 - 規劃（brainstorming、寫計畫）做完之後，開一個乾淨的新對話再執行計畫。雲端每一輪都要重讀整段對話，context 從 180k 掉回 30–50k，每一輪的成本就少 3、4 倍。
 - 驗收靠 verify 和 `git diff --stat` 抽檢，不必把整個檔案讀進雲端 context。
-- 單一檔案的小改動給 `max_tool_calls: 15`，要動多個檔案給 30–40。撞限的任務用 `continue_task` 接著做，不要重新委派。
+- 單一檔案的改動給 `max_tool_calls: 30`，更大的任務就不要填。撞限的任務用 `continue_task` 接著做，不要重新委派。
 - 派大不派小。約 40 行以內的修改，雲端自己 `edit_file` 一次就好；寫規格、等待、讀報告的來回比它還貴。適合委派的是介面明確、產出 300 行以上，或有大量重複測試的單一任務。
 - 測試和實作放在同一個任務裡，不要拆成「先派 RED、再派實作」兩次委派，除非你一定要先看到失敗的狀態。拆開會讓來回次數加倍。
 - 地端偶爾會寫錯（位元欄位、不熟的語法），報告裡的 verify 結果和 `git diff` 抽檢還是要看，不要因為「已經委派了」就跳過。

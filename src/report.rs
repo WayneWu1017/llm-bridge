@@ -34,6 +34,8 @@ pub enum VerifyContext {
     Normal,
     /// Verify ran once after the tool-call limit stopped the model.
     AfterToolLimit,
+    /// Verify ran once after a repeated call or a full context window stopped the model.
+    AfterStop,
     /// The task time limit stopped it; verify was skipped.
     TimeLimit,
 }
@@ -48,6 +50,8 @@ pub struct RunStats {
     pub elapsed: Duration,
     /// Largest `prompt_tokens` of any turn.
     pub peak_context: u64,
+    /// The window the context guard uses; None = unknown, so there is no guard.
+    pub context_window: Option<u64>,
     pub completion_tokens: u64,
     /// Sum over turns, when the server reported it for any turn.
     pub reasoning_tokens: Option<u64>,
@@ -157,6 +161,7 @@ pub fn render(
     }
     let after_limit = match stats.verify_context {
         VerifyContext::AfterToolLimit => " (run after the tool-call limit)",
+        VerifyContext::AfterStop => " (run after the task was stopped)",
         VerifyContext::TimeLimit => {
             " (earlier attempt; the final code was not verified: task time limit reached)"
         }
@@ -224,8 +229,12 @@ pub fn render(
     } else {
         String::new()
     };
+    let window = stats
+        .context_window
+        .map(|n| format!(" of {}", format_tokens(n)))
+        .unwrap_or_default();
     lines.push(format!(
-        "local model: {} ({}), reasoning {}, peak context {} tokens, output {} tokens{reasoning}{cache}",
+        "local model: {} ({}), reasoning {}, peak context {}{window} tokens, output {} tokens{reasoning}{cache}",
         stats.model,
         stats.server,
         stats.reasoning_effort.as_deref().unwrap_or("default"),
