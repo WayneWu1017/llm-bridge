@@ -187,3 +187,12 @@ async fn no_usage_means_no_guard() {
     let (out, _) = run_input(&e, &b, windowed(&e, 1), limits()).await;
     assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
 }
+
+#[tokio::test]
+async fn a_failed_edit_between_repeats_keeps_the_count() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![list(), list(), edit("nope"), list(), finish()]);
+    let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+    assert_eq!(nudges(&e), 1);
+}
