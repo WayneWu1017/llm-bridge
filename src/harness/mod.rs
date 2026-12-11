@@ -10,7 +10,7 @@ use crate::store::{TaskId, TaskStatus};
 pub const NUDGE: &str = "Use tools to continue, or call finish when done.";
 
 /// The last turn of a task that ran out of tool calls: no tools, so the model can only answer.
-pub const ACCOUNT_REQUEST: &str = "You are out of tool calls, so this is the last turn and no tools are available. \
+pub const ACCOUNT_REQUEST: &str = "This task is being stopped, so this is the last turn and no tools are available. \
 Reply in plain text, at most 10 short lines, in two parts: `Done:` the requirements of the task you finished and \
 checked, then `Not done:` the requirements you did not finish or are not sure about. Name the file or behaviour \
 for each. Do not claim anything you did not do.";
@@ -62,6 +62,7 @@ pub struct HarnessOutcome {
     pub report: String,
 }
 
+mod guard;
 mod run;
 mod todo;
 mod tools;

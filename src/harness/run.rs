@@ -17,6 +17,7 @@ use crate::sandbox::Sandbox;
 use crate::store::{TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::truncate_output;
 
+use super::guard::{Repeat, RepeatGuard};
 use super::todo::{Todo, render_todos, restore_from_history, unfinished_summary};
 use super::tools::{check_tool_def, local_tool_defs, tool_label};
 use super::{ACCOUNT_REQUEST, HarnessOutcome, NUDGE, TaskInput};
@@ -85,6 +86,8 @@ pub async fn run_task(
         progress,
         stop: None,
         reminded: false,
+        // Empty at the start of every run, resume included.
+        guard: RepeatGuard::default(),
         todos: input
             .resume
             .as_ref()
@@ -94,7 +97,7 @@ pub async fn run_task(
     let mut status = run.drive(backend, &input, limits, &cancel, started).await;
     run.stats.verify_context = match run.stop {
         Some(StopReason::TimeLimit) => VerifyContext::TimeLimit,
-        Some(StopReason::ToolLimit) => {
+        Some(StopReason::ToolLimit | StopReason::Repeat) => {
             // The model ran out of tool calls: still tell the caller whether its edits work.
             let changed = !compute_changes(&run.sb, &run.rec.touched()).is_empty();
             if let (true, Some(cmd)) = (changed, input.verify.as_deref()) {
@@ -112,7 +115,11 @@ pub async fn run_task(
                     }
                     Some(_) => {}
                 }
-                VerifyContext::AfterToolLimit
+                if run.stop == Some(StopReason::Repeat) {
+                    VerifyContext::AfterStop
+                } else {
+                    VerifyContext::AfterToolLimit
+                }
             } else {
                 VerifyContext::Normal
             }
@@ -164,6 +171,8 @@ pub(super) struct Run {
     stop: Option<StopReason>,
     /// The near-limit reminder was already sent.
     reminded: bool,
+    /// Counts repeated identical tool calls; empty at the start of every run.
+    guard: RepeatGuard,
     /// The model's own checklist, replaced whole by every `todo_write` call.
     pub(super) todos: Vec<Todo>,
 }
@@ -176,6 +185,8 @@ const ACCOUNT_MAX_CHARS: usize = 2000;
 enum StopReason {
     ToolLimit,
     TimeLimit,
+    /// The same call repeated 5 times with the same result, no file changed in between.
+    Repeat,
 }
 
 /// One nudge to wrap up when few tool calls or little time is left.
@@ -319,6 +330,9 @@ impl Run {
                 messages.push(ChatMessage::user(NUDGE));
             }
             let mut finished = None;
+            let mut repeats = None;
+            // The call that reached the stop count, if one did.
+            let mut stuck = None;
             // `run_check` and then `finish` run after the other calls of the same batch, so
             // the check and the verify command see their edits.
             let ordered = calls
@@ -371,12 +385,50 @@ impl Run {
                         r = self.dispatch(&call.function.name, &call.function.arguments) => r,
                     }
                 };
+                let repeat =
+                    self.guard
+                        .observe(&call.function.name, &call.function.arguments, &result);
+                if repeat == Repeat::Warn && repeats.is_none() {
+                    repeats = Some(call.function.name.clone());
+                }
+                // Acted on after the batch, so `finish` can still end the task.
+                if repeat == Repeat::Stop {
+                    let args: String = call.function.arguments.chars().take(200).collect();
+                    stuck = Some(format!("{} {args}", call.function.name));
+                }
                 logged.push(json!({
                     "name": call.function.name,
                     "arguments": call.function.arguments,
                     "result": result.chars().take(500).collect::<String>(),
                 }));
                 messages.push(ChatMessage::tool_result(&call.id, result));
+            }
+            if let Some(name) = repeats {
+                // Appended only after every tool result of the batch, never inserted.
+                messages.push(ChatMessage::user(format!(
+                    "You have made the same {name} call 3 times and got the same result. \
+Do something different. If you cannot get further, call finish and say what is blocking you."
+                )));
+            }
+            if let (Some(call), None) = (stuck, finished) {
+                self.stop = Some(StopReason::Repeat);
+                self.note = format!(
+                    "stopped: the same call was repeated 5 times with the same result \
+({call}) and no file changed in between"
+                );
+                self.save_messages(&input.id, &messages, &mut saved);
+                self.log(json!({
+                    "round": round,
+                    "request_messages": request_len,
+                    "tool_calls": logged,
+                    "cache_n": outcome.cache_n,
+                    "prompt_tokens": outcome.prompt_tokens,
+                    "completion_tokens": outcome.completion_tokens,
+                }));
+                self.account = self
+                    .ask_what_is_left(backend, &messages, input, cancel)
+                    .await;
+                return TaskStatus::GaveUp;
             }
             if finished.is_none() && !self.reminded {
                 let tip = limit_reminder(

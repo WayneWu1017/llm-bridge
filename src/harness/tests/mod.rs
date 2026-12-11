@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 mod basics;
 mod deps;
 mod files;
+mod guard;
 mod history;
 mod limits;
 mod run_check;

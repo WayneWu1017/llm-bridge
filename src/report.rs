@@ -34,6 +34,8 @@ pub enum VerifyContext {
     Normal,
     /// Verify ran once after the tool-call limit stopped the model.
     AfterToolLimit,
+    /// Verify ran once after a repeated call stopped the model.
+    AfterStop,
     /// The task time limit stopped it; verify was skipped.
     TimeLimit,
 }
@@ -157,6 +159,7 @@ pub fn render(
     }
     let after_limit = match stats.verify_context {
         VerifyContext::AfterToolLimit => " (run after the tool-call limit)",
+        VerifyContext::AfterStop => " (run after the task was stopped)",
         VerifyContext::TimeLimit => {
             " (earlier attempt; the final code was not verified: task time limit reached)"
         }
