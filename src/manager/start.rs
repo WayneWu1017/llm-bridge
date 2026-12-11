@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ProjectConfig;
 use crate::deps::DepRoots;
-use crate::harness::{Resume, TaskInput, run_task};
+use crate::harness::{Resume, TaskInput, awaits_answer, run_task};
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::sandbox::Sandbox;
 use crate::store::{SavedInput, TaskId, TaskState, TaskStatus, new_task_id, now_secs};
@@ -123,19 +123,6 @@ impl TaskManager {
                 state.status.as_str()
             ));
         }
-        // The task paused on a question: the answer is required, and checked before
-        // anything is claimed or written.
-        let answer = req
-            .instruction
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_string);
-        if state.status == TaskStatus::NeedsInput && answer.as_deref().is_none_or(str::is_empty) {
-            return Err(format!(
-                "task '{id}' is waiting for an answer to its question: \
-call continue_task with instruction=<your answer>"
-            ));
-        }
         let nothing = || {
             format!(
                 "nothing to continue: no saved conversation for '{id}' (it started before \
@@ -149,6 +136,29 @@ continue_task existed, or was cancelled before it started); use delegate_task"
             .map_err(|e| e.to_string())?
             .filter(|m| !m.is_empty())
             .ok_or_else(nothing)?;
+        // A question nobody answered: the task paused on it, or the run that carried the
+        // answer ended before the model saw it. The answer is then required. (A task stopped
+        // for a full context never reported its question.)
+        let answer = req
+            .instruction
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let answering = state.status == TaskStatus::NeedsInput
+            || (state.status != TaskStatus::GaveUp && awaits_answer(&history));
+        if answering && answer.is_none() {
+            return Err(format!(
+                "task '{id}' is waiting for an answer to its question: \
+call continue_task with instruction=<your answer>"
+            ));
+        }
+        let instruction = match answer {
+            Some(a) if answering => format!(
+                "Answer to your question:\n{a}\nFiles may have changed while you were stopped: \
+re-read a file before you edit it."
+            ),
+            _ => req.instruction.unwrap_or_else(|| DEFAULT_CONTINUE.into()),
+        };
         let saved = self
             .inner
             .store
@@ -229,14 +239,7 @@ set `model` in the llm-bridge config back to '{started_on}' and restart the clie
             timeout_secs,
             resume: Some(Resume {
                 history,
-                instruction: match previous_status {
-                    TaskStatus::NeedsInput => format!(
-                        "Answer to your question:\n{}\nFiles may have changed while you were stopped: \
-re-read a file before you edit it.",
-                        answer.unwrap_or_default()
-                    ),
-                    _ => req.instruction.unwrap_or_else(|| DEFAULT_CONTINUE.into()),
-                },
+                instruction,
                 run: state.runs,
                 previous_status,
             }),

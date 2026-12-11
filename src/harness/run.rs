@@ -194,6 +194,15 @@ const QUESTION_SENT: &str =
     "Question sent. The task pauses now; the answer arrives in the next message.";
 const MAX_QUESTION_CHARS: usize = 1000;
 
+/// True when the conversation stops on a question the model never got an answer to.
+pub(crate) fn awaits_answer(history: &[ChatMessage]) -> bool {
+    history
+        .iter()
+        .rev()
+        .take_while(|m| m.role == "tool")
+        .any(|m| m.content.as_deref() == Some(QUESTION_SENT))
+}
+
 /// How many questions a saved conversation has had accepted.
 fn questions_in(history: &[ChatMessage]) -> u32 {
     history

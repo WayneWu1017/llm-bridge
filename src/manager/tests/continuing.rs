@@ -292,3 +292,50 @@ async fn answering_a_question_continues_the_task() {
     );
     assert!(sent.contains("re-read"), "{sent}");
 }
+
+#[tokio::test]
+async fn an_answer_lost_in_the_queue_is_asked_for_again() {
+    let b = Arc::new(
+        ScriptedBackend::new(vec![
+            tool_turn("ask_cloud", json!({"question": "which?"})),
+            tool_turn("finish", json!({"summary": "other"})),
+            tool_turn("finish", json!({"summary": "ok"})),
+        ])
+        .with_delay(Duration::from_millis(500)),
+    );
+    let e = env(b.clone());
+    let p = git_project();
+    let id = e.mgr.delegate(req(p.path())).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::NeedsInput
+    );
+    let answer = |instruction: Option<&str>| ContinueRequest {
+        task_id: id.clone(),
+        instruction: instruction.map(String::from),
+        extra_tool_calls: None,
+    };
+    // The continue waits behind another task of the project and is cancelled there.
+    let other = e.mgr.delegate(req(p.path())).await.unwrap();
+    e.mgr.continue_task(answer(Some("use A"))).await.unwrap();
+    e.mgr.cancel(&id).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Cancelled
+    );
+    e.mgr.wait(&other, 5).await.unwrap();
+
+    let err = e.mgr.continue_task(answer(None)).await.unwrap_err();
+    assert!(err.contains("waiting for an answer"), "{err}");
+    e.mgr.continue_task(answer(Some("use A"))).await.unwrap();
+    assert_eq!(
+        e.mgr.wait(&id, 5).await.unwrap().status,
+        TaskStatus::Success
+    );
+    let sent = b.requests().last().unwrap().last().unwrap().clone();
+    assert!(
+        sent.content
+            .unwrap()
+            .starts_with("Answer to your question:\nuse A")
+    );
+}
