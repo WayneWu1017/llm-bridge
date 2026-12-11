@@ -96,7 +96,7 @@ llm-bridge uninit            # 移除 init 加過的所有東西
 
 `init` 會註冊 MCP server、在 `CLAUDE.md` / `AGENTS.md` 加上委派說明，並依專案類型偵測驗證指令（可用 `--verify "make test"` 指定）。Claude Code 和 Codex 還需要信任這個專案，細節見[單一專案設定](docs/usage.zh-TW.md#單一專案一鍵設定建議)。
 
-接著照常使用你的雲端 agent。它會把明確、局部的實作工作主動委派出去，你也可以直接說「這個交給地端模型做」。
+接著照常使用你的雲端 agent。超過小修改、又有測試或其他指令能檢查完成與否的實作工作，它會主動委派出去，你也可以直接說「這個交給地端模型做」。
 
 ## 安全性
 

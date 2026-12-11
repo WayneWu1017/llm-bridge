@@ -13,19 +13,20 @@ pub fn guidance() -> String {
         "",
         "This project has the `llm-bridge` MCP server. It hands coding work to a local model so the cloud quota is spent on thinking, not typing.",
         "",
-        "- **Delegate proactively** with `delegate_task` when a piece of work is clear, local and big enough to be worth the round trip: a new module, a long test suite, repetitive changes that follow an existing pattern, a bug with a concrete error message that needs a compile-and-fix loop. Do not wait to be asked.",
+        "- **Delegate proactively** with `delegate_task` whenever you can say what \"done\" looks like and a command can check it. Tests that exercise the behaviour count; a build, type check or lint is enough only when compiling is the whole point. Touching many files or layers is not a reason to keep a task: a whole feature across several files and layers is a good one once its behaviour and interfaces are decided. Do not wait to be asked.",
         "- **Do not delegate small edits.** A change of roughly 40 lines or less is cheaper to make yourself: writing the task, waiting and reading the report costs more than one `edit_file`. The best fit is one task with a clear interface, 300+ lines of output, or many repetitive tests.",
-        "- **One task, not two.** Do not split test and implementation into two delegations (red, then green) unless you must inspect the failing state. Hand over both together with a `max_tool_calls` large enough to finish.",
-        "- Write `task` with a clear definition of done, and list the files or symbols you already know in `files`.",
-        "- Keep for yourself: clarifying requirements, architecture and design decisions, large cross-cutting changes, judgment calls, and the final review.",
+        "- **One task, not two.** Do not split test and implementation into two delegations (red, then green) unless you must inspect the failing state. Hand over both together.",
+        "- **Keep for yourself** what no command can judge: finding out what the user wants, design decisions, how a screen compares with a mockup, behaviour across systems that no test here exercises, and the final review.",
+        "- **Write the task so it needs no questions:** the goal, the definition of done, the decisions already made (error handling, names, interfaces other code relies on) and what not to touch. List the files or symbols you know in `files`; pass `verify` when the project has no default.",
         "- Size each task: pass `reasoning: \"low\"` for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`. Leave `max_tool_calls` unset for anything that touches several files: the limit is 120 by default and a task that gets stuck is stopped early. Set 30 for a change in a single file.",
         "- If the result says `status: running`, wait without polling: run `llm-bridge wait <task_id>` as a background command, from the project directory. It prints the final report when the task ends. Delegated several independent tasks? Start them all first, then wait for all of them with one command: `llm-bridge wait <id1> <id2> ...`.",
         "  - Claude Code: Bash tool with `run_in_background: true`; you are notified when it exits.",
         "  - Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, run from the project directory, then end your turn; you are woken when it exits.",
         "  - Codex: `exec_command`, then `write_stdin` with empty `chars` and `yield_time_ms: 300000`; repeat until it exits.",
         "  - Anything else: call `await_task` with the task id.",
-        "- The report is compact on purpose. Spot-check the listed files with `git diff` instead of re-reading everything.",
+        "- The report is compact on purpose. Spot-check the listed files with `git diff` instead of re-reading everything. A passing verify says nothing about what it does not cover, so when the local model also wrote the tests, read them.",
         "- On `gave_up` or `verify_failed`, read the report. If the diff heads the right way, call `continue_task` with the task id (add an `instruction` if it needs steering) instead of starting over: it keeps the files already changed and what the local model already read. It also works for a small follow-up after `success`.",
+        "- On `needs_input` the local model has paused with a `question`. Answer with `continue_task`, putting the answer in `instruction`. Answer it yourself when the answer follows from what the user asked, the code or decisions already made; otherwise ask the user first.",
         "- If the change is wrong, call `revert_task`, then fix it yourself or delegate again with a sharper task.",
     ]
     .join("\n")
@@ -240,6 +241,27 @@ mod tests {
             "One task, not two",
         ] {
             assert!(g.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn guidance_delegates_by_what_a_command_can_check() {
+        let g = guidance();
+        for word in [
+            "a command can check it",
+            "Touching many files or layers is not a reason",
+            "compiling is the whole point",
+            "what no command can judge",
+            "needs no questions",
+            "`needs_input`",
+            "ask the user first",
+            "follows from what the user asked",
+            "read them",
+        ] {
+            assert!(g.contains(word), "{word}");
+        }
+        for gone in ["clear, local", "large cross-cutting changes"] {
+            assert!(!g.contains(gone), "{gone}");
         }
     }
 

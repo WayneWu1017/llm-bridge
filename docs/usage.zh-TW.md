@@ -151,13 +151,13 @@ llm-bridge uninit                            # 移除 init 加過的所有東西
   | Antigravity | `.agents/rules/llm-bridge.md`（`trigger: always_on`，整份檔案由 init 擁有） |
 
   已經被 git 追蹤的檔案（例如專案原本就有 `.mcp.json`）exclude 擋不住，init 會警告但照常寫入。`init` 在 `--local` 和一般模式之間切換時，會自動移走另一種形式的說明，不會載入兩份；`uninit` 不需要旗標，兩種形式都清（包含 exclude 區塊）。Claude Code 的 hook 要 `llm-bridge` 在 PATH 上。如果一般模式留下的說明已經被 commit 進 `CLAUDE.md` / `AGENTS.md`，`--local` 不會去改這些已追蹤的檔案，只會提醒你自己移除那段，否則說明會載入兩次。Codex 的專案設定會蓋過全域設定，所以如果你在 `~/.codex/config.toml` 設了自己的 `developer_instructions`，在 local 模式的專案裡它可能被專案的值取代（這點沒有實測）。
-- **主動委派：** 說明段落會告訴雲端 agent，把明確、局部的實作工作主動交給 `delegate_task`，設計和審查留給自己做。段落用 `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->` 包住，重跑 `init` 只會更新這一段。
+- **主動委派：** 說明段落會告訴雲端 agent，超過小修改、又有指令能檢查完成與否的工作，就算跨很多檔案也主動交給 `delegate_task`；指令判斷不了的（需求、設計、畫面好不好、最後審查）留給自己做。段落用 `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->` 包住，重跑 `init` 只會更新這一段。
 - **不破壞既有內容：** 既有設定裡的其他 server、TOML 註解、說明檔原本的文字都會保留。任何一個檔案解析失敗，就整個中止，一個檔案都不寫。`uninit` 後專案會回到 init 前的狀態，只有一個例外：JSON 檔如果原本不是 2 格縮排，會被重新排版。
 - **verify 自動偵測：** `Cargo.toml` → `cargo check && cargo test --quiet`；有 test script 的 `package.json` → `npm test`；Python → `pytest -q`；Go → `go build ./... && go test ./...`。已經有 `.llm-bridge.toml` 時不會覆蓋，要覆蓋就加 `--force`。
 - **Codex：** 要在 Codex 把這個專案設為 trusted，`.codex/config.toml` 才會生效。
 - **Claude Code：** 專案也要先被信任（在專案裡以互動模式開一次 Claude Code，接受信任對話框），`.claude/settings.local.json` 裡的允許規則才會生效。
 - **Antigravity CLI：** 實測過，在專案裡看得到 llm-bridge 的工具，專案外看不到。**Antigravity IDE** 是否也會讀 `.agents/plugins/` 還沒驗證。
-- **已經設定過的專案：** 升級 llm-bridge 後要重跑一次 `llm-bridge init`，才會更新說明段落（等待方式、任務分級、`continue_task`）以及 Claude Code 的權限。
+- **已經設定過的專案：** 升級 llm-bridge 後要重跑一次 `llm-bridge init`，才會更新說明段落（下放範圍、等待方式、任務分級、`continue_task`、回答 `needs_input`）以及 Claude Code 的權限。
 
 ## 接上 client（全域，不建議）
 
@@ -255,7 +255,7 @@ note: parse_percent now returns Result ...
 - 規劃（brainstorming、寫計畫）做完之後，開一個乾淨的新對話再執行計畫。雲端每一輪都要重讀整段對話，context 從 180k 掉回 30–50k，每一輪的成本就少 3、4 倍。
 - 驗收靠 verify 和 `git diff --stat` 抽檢，不必把整個檔案讀進雲端 context。
 - 單一檔案的改動給 `max_tool_calls: 30`，更大的任務就不要填。撞限的任務用 `continue_task` 接著做，不要重新委派。
-- 派大不派小。約 40 行以內的修改，雲端自己 `edit_file` 一次就好；寫規格、等待、讀報告的來回比它還貴。適合委派的是介面明確、產出 300 行以上，或有大量重複測試的單一任務。
+- 派大不派小。約 40 行以內的修改，雲端自己 `edit_file` 一次就好；寫規格、等待、讀報告的來回比它還貴。適合委派的是有指令能檢查完成與否的單一任務：介面已經決定好的跨檔功能、產出 300 行以上，或有大量重複測試。
 - 測試和實作放在同一個任務裡，不要拆成「先派 RED、再派實作」兩次委派，除非你一定要先看到失敗的狀態。拆開會讓來回次數加倍。
 - 地端偶爾會寫錯（位元欄位、不熟的語法），報告裡的 verify 結果和 `git diff` 抽檢還是要看，不要因為「已經委派了」就跳過。
 

@@ -151,13 +151,13 @@ Running it from a subdirectory works too; it walks up to the git repository root
   | Antigravity | `.agents/rules/llm-bridge.md` (`trigger: always_on`; init owns the whole file) |
 
   Files already tracked by git (for example an existing `.mcp.json`) cannot be excluded; init warns and writes them anyway. Switching `init` between `--local` and normal mode removes the other form of the guidance, so it is never loaded twice; `uninit` needs no flag and cleans both forms (including the exclude block). The Claude Code hook needs `llm-bridge` on PATH. If guidance from normal mode was already committed to `CLAUDE.md` / `AGENTS.md`, `--local` does not edit those tracked files; it reminds you to remove that section yourself, otherwise the guidance loads twice. Codex project settings override global ones, so if you set your own `developer_instructions` in `~/.codex/config.toml`, the project value may replace it in a local-mode project (untested).
-- **Proactive delegation:** the guidance tells the cloud agent to hand clear, self-contained implementation work to `delegate_task` and keep design and review for itself. The section is wrapped in `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->`, and running `init` again updates only that section.
+- **Proactive delegation:** the guidance tells the cloud agent to hand to `delegate_task` any work bigger than a small edit whose completion a command can check, even across many files, and to keep for itself what no command can judge (requirements, design, how a screen looks, the final review). The section is wrapped in `<!-- llm-bridge:start -->` / `<!-- llm-bridge:end -->`, and running `init` again updates only that section.
 - **Existing content is preserved:** other servers in existing settings, TOML comments and the original text of instruction files are kept. If any file fails to parse, the whole run aborts and nothing is written. After `uninit` the project is back to its pre-init state, with one exception: a JSON file that was not 2-space indented gets reformatted.
 - **Verify auto-detection:** `Cargo.toml` → `cargo check && cargo test --quiet`; `package.json` with a test script → `npm test`; Python → `pytest -q`; Go → `go build ./... && go test ./...`. An existing `.llm-bridge.toml` is not overwritten unless you add `--force`.
 - **Codex:** mark the project as trusted in Codex, or `.codex/config.toml` has no effect.
 - **Claude Code:** the project must also be trusted (open Claude Code interactively in it once and accept the trust dialog), or the allow rules in `.claude/settings.local.json` have no effect.
 - **Antigravity CLI:** tested; llm-bridge's tools are visible inside the project and not outside it. Whether the **Antigravity IDE** also reads `.agents/plugins/` has not been verified.
-- **Projects already set up:** after upgrading llm-bridge, run `llm-bridge init` again to update the guidance (how to wait, task sizing, `continue_task`) and Claude Code's permissions.
+- **Projects already set up:** after upgrading llm-bridge, run `llm-bridge init` again to update the guidance (what to delegate, how to wait, task sizing, `continue_task`, answering `needs_input`) and Claude Code's permissions.
 
 ## Connecting a client globally (not recommended)
 
@@ -255,7 +255,7 @@ Every `await_task` makes the cloud agent re-read the whole conversation, so poll
 - After planning (brainstorming, writing a plan), execute it in a fresh conversation. The cloud model re-reads the whole conversation every turn, so dropping the context from 180k to 30–50k cuts the cost per turn by 3 to 4 times.
 - Accept work based on verify and a `git diff --stat` spot check; there is no need to read whole files into the cloud context.
 - Use `max_tool_calls: 30` for a single-file change and leave it unset for anything bigger. When a task hits the limit, resume it with `continue_task` instead of delegating again.
-- Delegate big pieces, not small ones. For about 40 lines or less, one `edit_file` by the cloud agent is cheaper than writing a spec, waiting and reading the report. Good candidates are single tasks with a clear interface, 300+ lines of output, or many repetitive tests.
+- Delegate big pieces, not small ones. For about 40 lines or less, one `edit_file` by the cloud agent is cheaper than writing a spec, waiting and reading the report. Good candidates are single tasks whose completion a command can check: a feature across several files with its interfaces decided, 300+ lines of output, or many repetitive tests.
 - Put tests and implementation in the same task rather than delegating "red" and then "green", unless you really need to see the failing state first. Splitting doubles the round trips.
 - The local model sometimes gets things wrong (bit fields, unfamiliar syntax). Still read the verify result and spot-check `git diff`; do not skip it just because the work was delegated.
 
