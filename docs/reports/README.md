@@ -1,6 +1,6 @@
 # llm-bridge 實測報告
 
-[llm-bridge](../../README.md) 讓雲端 AI 助理（Claude Code、Codex、Antigravity 等）把寫程式的工作委派給本機的地端模型，減少雲端額度的消耗。這個資料夾收錄實際用過之後的測量結果：做得到什麼、省了多少、哪裡不行。
+[llm-bridge](../../README.zh-TW.md) 讓雲端 AI 助理（Claude Code、Codex、Antigravity 等）把寫程式的工作委派給本機的地端模型，減少雲端額度的消耗。這個資料夾收錄實際用過之後的測量結果：做得到什麼、省了多少、哪裡不行。
 
 每份報告標明用的推論機、推論引擎與模型設定，規格見 [機台規格對照表](hardware-profiles.md)。
 
