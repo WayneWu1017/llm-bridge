@@ -9,15 +9,17 @@
 | 累計實測批次 | `9` 批（最新版本 `v0.4.0`；`strata` `7` 批、`basalt` `2` 批） |
 | 任務總通過率 | 全體 `56/74`（`75.7%`）；分引擎：`strata` `38/48`（`79.2%`）、`basalt` `18/26`（`69.2%`） |
 | 地端累計產出 | 約 `18,661+` 行程式碼與測試（吸收 `2,206+` 次地端 tool calls） |
-| 粗估移轉 / 淨省 Output | 約 `279.9k` tokens 總移轉量（`strata` `198.5k` / `basalt` `81.4k`；基準：`15` tok/行，未扣除雲端開銷） |
+| 粗估移轉量（毛額） | 約 `279.9k` output tokens（`strata` `198.5k` / `basalt` `81.4k`；地端行數 × `15`）。**不等於淨省**：未扣除雲端的規格撰寫、審查與接手開銷，例如 `v0.2.0` 批次扣除後為 `-18.3k` |
 | Prompt Cache 命中率 | `79%–100%`（有量測批次；排除 `1` 筆 `0%` 單輪連線冒煙測試） |
+
+行數的算法各批不完全相同：多數只計通過的任務；兩個 `Old` 批次計全部產出（含未通過任務）；`v0.3.0` 批次含約 `2,000` 行只通過靜態 lint 的介面程式。tool calls 次數含未通過任務與早期試作。
 
 ## 整體效益
 
-- **高快取移轉逾 1.8 萬行**：9 批通過 +18,661 行、2,206+ 次呼叫，快取 79%–100%。
-- **35B 模型明顯提速**：Basalt 搭 NVFP4 單任務 22s–3m15s，快於 125B 模型。
-- **TDD 搭接續機制提升過關率**：先寫測試並延續既有脈絡，跨檔與除錯批次穩定通過。
-- **行為測試與拆半寫法更可靠**：預附行為驗證並拆分複雜介面，減少前端只過 lint 的假象。
+- **地端累計產出逾 1.8 萬行**：9 批共約 18,661 行、2,206+ 次呼叫，快取 79%–100%。
+- **35B 模型的批次較快**：Strata 與 Basalt 上單任務多在 22s–3m15s（各批任務不同，非對照測試）。
+- **TDD 搭接續的批次通過情況好**：先寫測試並延續既有脈絡，跨檔與除錯多能通過（無對照組）。
+- **行為測試加拆分任務較好驗收**：單一批次的觀察，前端不再只靠 lint 判斷。
 
 ## 已知缺點
 
@@ -30,8 +32,8 @@
 
 | 日期 | 版本 | 技術棧（報告連結） | 雲端 | 推論機 / 引擎 / 模型 | 通過率 | 一句話摘要 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 2026-12-03 | `Old` | [Python / Flutter / Go 跨端應用](2026-12-03-old-python-flutter-go.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` / `strata` / `flash-next-iq3s` | `1/3` | 產出約 `1,200` 行（移轉約 `18.0k` tok），等待輪詢與接手抵銷淨省 |
-| 2026-12-03 | `Old` | [Next.js / TypeScript 全端網頁](2026-12-03-old-nextjs-typescript.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` / `strata` / `flash-next-iq3s` | `3/7` | 產出 `1,300+` 行（移轉約 `19.5k` tok，純委派淨省約 `11.5k`），受撞限與接手影響 |
+| 未記錄 | `Old` | [Python / Flutter / Go 跨端應用](2026-12-03-old-python-flutter-go.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` / `strata` / `flash-next-iq3s` | `1/3` | 產出約 `1,200` 行（移轉約 `18.0k` tok），等待輪詢與接手抵銷淨省 |
+| 未記錄 | `Old` | [Next.js / TypeScript 全端網頁](2026-12-03-old-nextjs-typescript.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` / `strata` / `flash-next-iq3s` | `3/7` | 產出 `1,300+` 行（移轉約 `19.5k` tok，只扣委派開銷約 `11.5k`），計入接手修補則雲端消耗更高 |
 | 2026-12-02 | `v0.1.0` | [Rust / Tauri / Svelte 桌面應用](2026-12-02-v0.1.0-rust-tauri-svelte.md) | `—` | `win-5060ti` / `strata` / `flash-next-iq3s` | `4/7` | 有效產出 `+1,102` 行（移轉約 `16.5k` tok），快取 `79%–99%`，系統 API 驗證受阻 |
 | 2026-12-03 | `v0.1.0` | [Rust / Tauri / Svelte 桌面應用](2026-12-03-v0.1.0-rust-tauri-svelte.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` / `strata` / `flash-next-iq3s` | `3/3` | 產出 `+767` 行（移轉約 `11.5k` tok），前端極快但 Rust 推理耗時近 20 分鐘 |
 | 2026-12-04 | `v0.1.0` | [Rust / Tauri / Windows Service 桌面應用](2026-12-04-v0.1.0-rust-tauri-windows-service.md) | `Gemini 4 Hydrogen (High)` | `win-5060ti` / `strata` / `flash-next-iq3s` | `11/11` | 產出 `+1,910` 行（移轉約 `28.7k` tok），TDD 搭接續機制全過，快取 `80%–99%` |
