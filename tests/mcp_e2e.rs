@@ -529,6 +529,7 @@ async fn e2e_server_texts_tell_what_to_delegate() {
         "needs_input",
         "ask the user first",
         "decisions already made, otherwise",
+        "not only that it compiles",
     ] {
         assert!(info.contains(word), "{word}");
     }
@@ -538,6 +539,10 @@ async fn e2e_server_texts_tell_what_to_delegate() {
     let description = delegate.description.as_deref().unwrap();
     assert!(
         description.contains("bigger than a small edit"),
+        "{description}"
+    );
+    assert!(
+        description.contains("not only that it compiles"),
         "{description}"
     );
     assert!(

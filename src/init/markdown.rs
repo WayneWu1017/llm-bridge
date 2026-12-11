@@ -13,7 +13,7 @@ pub fn guidance() -> String {
         "",
         "This project has the `llm-bridge` MCP server. It hands coding work to a local model so the cloud quota is spent on thinking, not typing.",
         "",
-        "- **Delegate proactively** with `delegate_task` whenever you can say what \"done\" looks like and a command can check it (build, tests, type check, lint). Spread is not a reason to keep a task: a whole feature across several files and layers is a good one once its behaviour and interfaces are decided. Do not wait to be asked.",
+        "- **Delegate proactively** with `delegate_task` whenever you can say what \"done\" looks like and a command can check it. Tests that exercise the behaviour count; a build, type check or lint is enough only when compiling is the whole point. Touching many files or layers is not a reason to keep a task: a whole feature across several files and layers is a good one once its behaviour and interfaces are decided. Do not wait to be asked.",
         "- **Do not delegate small edits.** A change of roughly 40 lines or less is cheaper to make yourself: writing the task, waiting and reading the report costs more than one `edit_file`. The best fit is one task with a clear interface, 300+ lines of output, or many repetitive tests.",
         "- **One task, not two.** Do not split test and implementation into two delegations (red, then green) unless you must inspect the failing state. Hand over both together.",
         "- **Keep for yourself** what no command can judge: finding out what the user wants, design decisions, how a screen compares with a mockup, behaviour across systems that no test here exercises, and the final review.",
@@ -249,7 +249,8 @@ mod tests {
         let g = guidance();
         for word in [
             "a command can check it",
-            "Spread is not a reason",
+            "Touching many files or layers is not a reason",
+            "compiling is the whole point",
             "what no command can judge",
             "needs no questions",
             "`needs_input`",
