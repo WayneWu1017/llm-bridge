@@ -195,11 +195,11 @@ tool_timeout_sec = 120
 | 工具 | 用途 |
 |---|---|
 | `delegate_task` | 交辦任務，參數有 `project_root`、`task`，選填 `files`、`verify`、`wait_secs`、`reasoning`（`none`/`low`/`medium`/`high`）、`max_tool_calls`、`timeout_secs`（後兩者不能超過全域上限）。45 秒內完成就直接回傳報告，否則回傳 `status: running`、task id 和目前進度 |
-| `continue_task` | 接續已經結束的任務：同一個 task id，保留已經改的檔案和地端模型讀過的內容。參數有 `task_id`，選填 `instruction`、`extra_tool_calls`、`wait_secs`。`gave_up` 或 `verify_failed` 而且方向對的時候用它，不必重做；`success` 之後想補一點東西也可以。`revert_task` 還原的是整個任務（所有次的接續） |
+| `continue_task` | 接續已經結束的任務：同一個 task id，保留已經改的檔案和地端模型讀過的內容。參數有 `task_id`，選填 `instruction`、`extra_tool_calls`、`wait_secs`。`gave_up` 或 `verify_failed` 而且方向對的時候用它，不必重做；`success` 之後想補一點東西也可以；任務結束在 `needs_input` 時也用它回答（`instruction` 帶你的答案，此時必填）。`revert_task` 還原的是整個任務（所有次的接續） |
 | `await_task` | 繼續等一個任務，用長輪詢（最多 50 秒） |
 | `cancel_task` | 中止任務，最多等 10 秒讓它收尾，已經做的修改會保留。任務已經結束時會回傳它實際的狀態 |
 | `revert_task` | 還原任務改過的檔案。任務結束後又被別人改過的檔案會跳過，加 `force=true` 才覆蓋 |
-| `bridge_status` | 檢查 Strata 連不連得上，並列出執行中的任務和各自的進度 |
+| `bridge_status` | 檢查 Strata 連不連得上，列出執行中的任務和各自的進度，以及這個 session 裡等你回答（`needs_input`）的任務 |
 
 任務還在跑的時候，回傳的文字會附上進度：
 
@@ -228,6 +228,7 @@ note: parse_percent now returns Result ...
 - 報告的 `changed:` 會標出新檔與被刪的檔：`src/new.rs (new, +40)`、`src/old.rs (deleted, -30)`。搬檔會顯示成一個 `deleted` 加一個 `new`。
 - 剩下的 tool calls 或時間不多時，地端模型會收到一次提醒，要它停止探索、盡快收尾。
 - tool calls 用完時，只要有改檔，llm-bridge 仍會跑一次 verify，這時報告會寫 `(run after the tool-call limit)`。verify 通過就回報 `success`，並在 `note` 註明模型沒有自己呼叫 finish、內容可能不完整，要對照 diff 檢查；verify 沒過仍是 `gave_up`。因為時間到而停止時則不跑 verify。
+- 地端模型也可以用它的 `ask_cloud` 工具把任務暫停來提問：任務這時結束在 `needs_input`，報告裡會有 `question:` 一行寫出問題。用 `continue_task` 回答，把答案放在 `instruction`（此時必填）；答案會送給模型，任務保留已經改的檔案。整個任務（所有次的接續）最多問 `[limits] max_questions` 次（預設 1，`0` 表示模型完全拿不到這個工具）。舊版讀不懂這個狀態的任務，所以同一台電腦上的 llm-bridge 要一起升級。
 - 第 3 次出現完全相同的呼叫（同一個工具、同一組參數、同一個結果，中間沒有任何檔案變動）時，模型會收到一次提醒，要它換個做法；第 5 次則直接停止任務，回報 `gave_up`。
 - 對話用到模型 context window 的 75% 時，模型會收到一次提醒，要它盡快收尾；到 90% 時任務直接停止，回報 `gave_up`，不應再繼續（應把剩下的工作委派成新任務）。context window 取自 `[llm] context_length`，否則取自伺服器的 `/models`；兩者都拿不到時就沒有這個守護。報告裡的 `peak context X of Y tokens` 就是它用的上限。如果你的 server 回報的是多個 slot 共用的總量（llama.cpp 的 `--parallel`），請自己填 `context_length`。
 - `local model:` 那一行最後的 `prompt computed … (cache hit …%)` 是地端 GPU 實際算了多少 prompt，以及 prefix cache 的命中率。只要有任何一輪沒回報 cache 資訊就整段省略。

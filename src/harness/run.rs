@@ -19,7 +19,7 @@ use crate::tools::truncate_output;
 
 use super::guard::{Repeat, RepeatGuard};
 use super::todo::{Todo, render_todos, restore_from_history, unfinished_summary};
-use super::tools::{check_tool_def, local_tool_defs, tool_label};
+use super::tools::{ask_cloud_tool_def, check_tool_def, local_tool_defs, tool_label};
 use super::{ACCOUNT_REQUEST, HarnessOutcome, NUDGE, TaskInput};
 use crate::verify::{VerifyResult, run_verify_cancellable};
 
@@ -94,6 +94,11 @@ pub async fn run_task(
             .resume
             .as_ref()
             .map_or_else(Vec::new, |r| restore_from_history(&r.history)),
+        pending_question: None,
+        questions_asked: input
+            .resume
+            .as_ref()
+            .map_or(0, |r| questions_in(&r.history)),
     };
     let started = Instant::now();
     let mut status = run.drive(backend, &input, limits, &cancel, started).await;
@@ -178,6 +183,33 @@ pub(super) struct Run {
     guard: RepeatGuard,
     /// The model's own checklist, replaced whole by every `todo_write` call.
     pub(super) todos: Vec<Todo>,
+    /// The question asked in the batch being run; only one is accepted per batch.
+    pending_question: Option<String>,
+    /// Questions earlier runs of this task asked.
+    questions_asked: u32,
+}
+
+/// The tool result of an accepted `ask_cloud` call. Saved conversations are read back by this
+/// exact text (`questions_in`, `awaits_answer`): changing it forgets the questions of old tasks.
+const QUESTION_SENT: &str =
+    "Question sent. The task pauses now; the answer arrives in the next message.";
+const MAX_QUESTION_CHARS: usize = 1000;
+
+/// True when the conversation stops on a question the model never got an answer to.
+pub(crate) fn awaits_answer(history: &[ChatMessage]) -> bool {
+    history
+        .iter()
+        .rev()
+        .take_while(|m| m.role == "tool")
+        .any(|m| m.content.as_deref() == Some(QUESTION_SENT))
+}
+
+/// How many questions a saved conversation has had accepted.
+fn questions_in(history: &[ChatMessage]) -> u32 {
+    history
+        .iter()
+        .filter(|m| m.role == "tool" && m.content.as_deref() == Some(QUESTION_SENT))
+        .count() as u32
 }
 
 /// How long the "what is left" turn may take; the task's own time budget is not used for it.
@@ -236,6 +268,9 @@ impl Run {
         started: Instant,
     ) -> TaskStatus {
         let mut tools = local_tool_defs(!input.deps.is_empty());
+        if limits.max_questions > 0 {
+            tools.push(ask_cloud_tool_def());
+        }
         if input.check.is_some() {
             tools.push(check_tool_def());
         }
@@ -359,16 +394,23 @@ impl Run {
                 let n = self.stats.tool_calls;
                 self.progress.update(|p| p.tool_calls = n);
                 let result = if call.function.name == "finish" {
-                    match self
-                        .finish(&call.function.arguments, input, limits, started, cancel)
-                        .await
-                    {
-                        FinishOutcome::Done(status, text) => {
-                            finished = Some(status);
-                            text
+                    if self.pending_question.is_some() {
+                        // Waiting for the answer to the question: finish does nothing.
+                        "ignored: waiting for the answer to your question".to_string()
+                    } else {
+                        match self
+                            .finish(&call.function.arguments, input, limits, started, cancel)
+                            .await
+                        {
+                            FinishOutcome::Done(status, text) => {
+                                finished = Some(status);
+                                text
+                            }
+                            FinishOutcome::Retry(feedback) => feedback,
                         }
-                        FinishOutcome::Retry(feedback) => feedback,
                     }
+                } else if call.function.name == "ask_cloud" {
+                    self.ask_cloud(&call.function.arguments, limits.max_questions)
                 } else if call.function.name == "run_check" && input.check.is_some() {
                     self.progress.update(|p| {
                         p.phase = Phase::Tool("run_check".into());
@@ -408,7 +450,7 @@ impl Run {
                 }));
                 messages.push(ChatMessage::tool_result(&call.id, result));
             }
-            if let Some(name) = repeats {
+            if let Some(name) = repeats.filter(|_| self.pending_question.is_none()) {
                 // Appended only after every tool result of the batch, never inserted.
                 messages.push(ChatMessage::user(format!(
                     "You have made the same {name} call 3 times and got the same result. \
@@ -427,12 +469,34 @@ Do something different. If you cannot get further, call finish and say what is b
 context. Do not use continue_task on this task (its conversation is full); delegate the \
 remaining work as a new task."
                 );
-            } else if let (Some(call), None) = (stuck, finished) {
+            } else if let (Some(call), None, true) =
+                (stuck, finished, self.pending_question.is_none())
+            {
                 self.stop = Some(StopReason::Repeat);
                 self.note = format!(
                     "stopped: the same call was repeated 5 times with the same result \
 ({call}) and no file changed in between"
                 );
+            }
+            // A pending question pauses the task: no "what is left" turn, no verify. Not with a
+            // full context: the answer could not be taken in any more.
+            if let Some(question) = self.pending_question.take()
+                && self.stop != Some(StopReason::ContextFull)
+            {
+                self.save_messages(&input.id, &messages, &mut saved);
+                self.log(json!({
+                    "round": round,
+                    "request_messages": request_len,
+                    "tool_calls": logged,
+                    "cache_n": outcome.cache_n,
+                    "prompt_tokens": outcome.prompt_tokens,
+                    "completion_tokens": outcome.completion_tokens,
+                }));
+                self.stats.question = Some(question);
+                self.note = "the local model is waiting for an answer: call continue_task \
+with this task_id and instruction=<your answer>; if only the user can decide, ask them first."
+                    .into();
+                return TaskStatus::NeedsInput;
             }
             if matches!(
                 self.stop,
@@ -588,6 +652,27 @@ Stop exploring: make the remaining edits now and call finish.",
         } else {
             FinishOutcome::Retry(truncate_output(feedback))
         }
+    }
+
+    /// One `ask_cloud` call: an accepted question is remembered for after the batch and
+    /// answered with `QUESTION_SENT`; every refusal is an `Error: …` string.
+    fn ask_cloud(&mut self, raw_args: &str, max_questions: u32) -> String {
+        let args = serde_json::from_str::<serde_json::Value>(raw_args).unwrap_or_default();
+        let question = args["question"].as_str().unwrap_or_default().trim();
+        if question.is_empty() {
+            return "Error: the question is empty; ask a real question or call finish".into();
+        }
+        if self.pending_question.is_some() {
+            return "Error: a question was already accepted in this batch; wait for the answer"
+                .into();
+        }
+        if self.questions_asked >= max_questions {
+            return "Error: no more questions for this task; use your best judgment and state \
+the assumption in finish's summary"
+                .into();
+        }
+        self.pending_question = Some(question.chars().take(MAX_QUESTION_CHARS).collect());
+        QUESTION_SENT.to_string()
     }
 
     /// Run the project's quick check for the model; None when cancelled meanwhile.

@@ -195,11 +195,11 @@ tool_timeout_sec = 120
 | Tool | Purpose |
 |---|---|
 | `delegate_task` | Hand over a task. Parameters: `project_root`, `task`; optional `files`, `verify`, `wait_secs`, `reasoning` (`none`/`low`/`medium`/`high`), `max_tool_calls`, `timeout_secs` (the last two cannot exceed the global limits). If it finishes within 45 seconds the report is returned directly; otherwise you get `status: running`, the task id and the current progress |
-| `continue_task` | Resume a finished task: same task id, keeping the files already changed and what the local model has read. Parameters: `task_id`; optional `instruction`, `extra_tool_calls`, `wait_secs`. Use it on `gave_up` or `verify_failed` when the direction is right, instead of starting over; it also works for a small addition after `success`. `revert_task` reverts the whole task, including every continuation |
+| `continue_task` | Resume a finished task: same task id, keeping the files already changed and what the local model has read. Parameters: `task_id`; optional `instruction`, `extra_tool_calls`, `wait_secs`. Use it on `gave_up` or `verify_failed` when the direction is right, instead of starting over; it also works for a small addition after `success`, and for answering a task that ended `needs_input` (then `instruction` carries your answer and is required). `revert_task` reverts the whole task, including every continuation |
 | `await_task` | Keep waiting for a task, by long polling (up to 50 seconds) |
 | `cancel_task` | Stop a task, waiting up to 10 seconds for it to wrap up; changes already made are kept. If the task has already ended, its actual status is returned |
 | `revert_task` | Restore the files a task changed. Files modified by someone else after the task ended are skipped; add `force=true` to overwrite them |
-| `bridge_status` | Check that the model server is reachable and list running tasks with their progress |
+| `bridge_status` | Check that the model server is reachable, list running tasks with their progress, and list this session's tasks that wait for an answer (`needs_input`) |
 
 While a task is running, the returned text includes its progress:
 
@@ -228,6 +228,7 @@ note: parse_percent now returns Result ...
 - `changed:` in the report marks new and deleted files: `src/new.rs (new, +40)`, `src/old.rs (deleted, -30)`. A moved file appears as one `deleted` plus one `new`.
 - When few tool calls or little time remain, the local model gets one reminder to stop exploring and wrap up.
 - If the tool calls run out and files were changed, llm-bridge still runs verify once, and the report says `(run after the tool-call limit)`. If verify passes, the status is `success` and the `note` says the model did not call finish itself, so the work may be incomplete and should be checked against the diff; if it fails, the status stays `gave_up`. Verify is not run when the task stops because time ran out.
+- The model can also pause a task with a question (its `ask_cloud` tool): the task then ends `needs_input`, and the report carries the question as a `question:` line. Answer it with `continue_task`, passing the answer as `instruction` (required then); the answer is sent to the model and the task keeps the files it already changed. A task gets at most `[limits] max_questions` questions over all its runs (default 1, `0` = the model never gets the tool). Older versions cannot read a task in this status, so upgrade every llm-bridge on the machine together.
 - The 3rd identical call (same tool, same arguments and same result, with no file changed in between) gets one reminder to do something different; the 5th stops the task as `gave_up`.
 - At 75% of the model's context window the model gets one reminder to wrap up; at 90% the task stops as `gave_up` and should not be continued (delegate the remaining work as a new task). The window comes from `[llm] context_length`, else from the server's `/models`; without it there is no such guard. The report shows it as `peak context X of Y tokens`. If your server reports one total shared by several slots (llama.cpp `--parallel`), set `context_length` yourself.
 - `prompt computed … (cache hit …%)` at the end of the `local model:` line is how much prompt the local GPU actually computed and the prefix cache hit rate. It is omitted if any turn reported no cache information.

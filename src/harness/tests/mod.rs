@@ -9,6 +9,7 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod ask;
 mod basics;
 mod deps;
 mod files;
@@ -96,6 +97,7 @@ fn limits() -> Limits {
         max_tool_calls: 40,
         max_verify_attempts: 3,
         max_check_calls: 6,
+        max_questions: 1,
         check_timeout_secs: 60,
         task_timeout_secs: 60,
         request_timeout_secs: 60,

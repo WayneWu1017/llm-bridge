@@ -69,6 +69,7 @@ mod run;
 mod todo;
 mod tools;
 
+pub(crate) use run::awaits_answer;
 pub use run::{limit_reminder, run_task};
 pub use tools::{check_tool_def, local_tool_defs};
 
