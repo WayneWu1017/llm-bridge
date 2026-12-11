@@ -229,6 +229,7 @@ note: parse_percent now returns Result ...
 - When few tool calls or little time remain, the local model gets one reminder to stop exploring and wrap up.
 - If the tool calls run out and files were changed, llm-bridge still runs verify once, and the report says `(run after the tool-call limit)`. If verify passes, the status is `success` and the `note` says the model did not call finish itself, so the work may be incomplete and should be checked against the diff; if it fails, the status stays `gave_up`. Verify is not run when the task stops because time ran out.
 - The 3rd identical call (same tool, same arguments and same result, with no file changed in between) gets one reminder to do something different; the 5th stops the task as `gave_up`.
+- At 75% of the model's context window the model gets one reminder to wrap up; at 90% the task stops as `gave_up` and should not be continued (delegate the remaining work as a new task). The window comes from `[llm] context_length`, else from the server's `/models`; without it there is no such guard.
 - `prompt computed … (cache hit …%)` at the end of the `local model:` line is how much prompt the local GPU actually computed and the prefix cache hit rate. It is omitted if any turn reported no cache information.
 - For files over 256 KiB, `read_file` refuses a call without `start_line` / `end_line` and tells the model to locate the spot with `grep` first. `grep` truncates matching lines longer than 300 characters. `node_modules` is not blocked (some frameworks keep their documentation there).
 

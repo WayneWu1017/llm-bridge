@@ -86,6 +86,7 @@ pub async fn run_task(
         progress,
         stop: None,
         reminded: false,
+        window_reminded: false,
         // Empty at the start of every run, resume included.
         guard: RepeatGuard::default(),
         todos: input
@@ -97,7 +98,7 @@ pub async fn run_task(
     let mut status = run.drive(backend, &input, limits, &cancel, started).await;
     run.stats.verify_context = match run.stop {
         Some(StopReason::TimeLimit) => VerifyContext::TimeLimit,
-        Some(StopReason::ToolLimit | StopReason::Repeat) => {
+        Some(StopReason::ToolLimit | StopReason::Repeat | StopReason::ContextFull) => {
             // The model ran out of tool calls: still tell the caller whether its edits work.
             let changed = !compute_changes(&run.sb, &run.rec.touched()).is_empty();
             if let (true, Some(cmd)) = (changed, input.verify.as_deref()) {
@@ -115,10 +116,9 @@ pub async fn run_task(
                     }
                     Some(_) => {}
                 }
-                if run.stop == Some(StopReason::Repeat) {
-                    VerifyContext::AfterStop
-                } else {
-                    VerifyContext::AfterToolLimit
+                match run.stop {
+                    Some(StopReason::Repeat | StopReason::ContextFull) => VerifyContext::AfterStop,
+                    _ => VerifyContext::AfterToolLimit,
                 }
             } else {
                 VerifyContext::Normal
@@ -171,6 +171,8 @@ pub(super) struct Run {
     stop: Option<StopReason>,
     /// The near-limit reminder was already sent.
     reminded: bool,
+    /// The context-window reminder was already sent.
+    window_reminded: bool,
     /// Counts repeated identical tool calls; empty at the start of every run.
     guard: RepeatGuard,
     /// The model's own checklist, replaced whole by every `todo_write` call.
@@ -187,6 +189,8 @@ enum StopReason {
     TimeLimit,
     /// The same call repeated 5 times with the same result, no file changed in between.
     Repeat,
+    /// The conversation reached 90% of the model's context window.
+    ContextFull,
 }
 
 /// One nudge to wrap up when few tool calls or little time is left.
@@ -410,12 +414,29 @@ impl Run {
 Do something different. If you cannot get further, call finish and say what is blocking you."
                 )));
             }
-            if let (Some(call), None) = (stuck, finished) {
+            // The context guards apply only when `finish` did not end the task in this batch.
+            let used = outcome.prompt_tokens + outcome.completion_tokens;
+            let window = input
+                .context_window
+                .filter(|_| used > 0 && finished.is_none());
+            if let Some(window) = window.filter(|w| used * 100 >= w * 90) {
+                self.stop = Some(StopReason::ContextFull);
+                self.note = format!(
+                    "stopped: the conversation reached {used} of the model's {window} token \
+context. Do not use continue_task on this task (its conversation is full); delegate the \
+remaining work as a new task."
+                );
+            } else if let (Some(call), None) = (stuck, finished) {
                 self.stop = Some(StopReason::Repeat);
                 self.note = format!(
                     "stopped: the same call was repeated 5 times with the same result \
 ({call}) and no file changed in between"
                 );
+            }
+            if matches!(
+                self.stop,
+                Some(StopReason::Repeat | StopReason::ContextFull)
+            ) {
                 self.save_messages(&input.id, &messages, &mut saved);
                 self.log(json!({
                     "round": round,
@@ -429,6 +450,23 @@ Do something different. If you cannot get further, call finish and say what is b
                     .ask_what_is_left(backend, &messages, input, cancel)
                     .await;
                 return TaskStatus::GaveUp;
+            }
+            if let Some(window) = window
+                && used * 100 >= window * 75
+                && !self.window_reminded
+            {
+                // Appended after every tool result of the batch, never inserted.
+                let mut tip = format!(
+                    "The conversation is using {}% of the context window. \
+Stop exploring: make the remaining edits now and call finish.",
+                    used * 100 / window
+                );
+                let unfinished = unfinished_summary(&self.todos);
+                if !unfinished.is_empty() {
+                    tip.push_str(&format!("\nUnfinished: {unfinished}"));
+                }
+                messages.push(ChatMessage::user(tip));
+                self.window_reminded = true;
             }
             if finished.is_none() && !self.reminded {
                 let tip = limit_reminder(

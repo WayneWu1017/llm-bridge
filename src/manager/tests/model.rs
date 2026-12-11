@@ -207,3 +207,38 @@ async fn continue_refuses_when_the_saved_model_is_no_longer_listed() {
     assert_eq!((after.runs, after.status), (before.runs, before.status));
     assert!(b2.requests().is_empty());
 }
+
+fn read_then_account() -> Vec<Result<crate::llm::ChatOutcome, crate::llm::LlmError>> {
+    vec![
+        tool_turn("read_file", serde_json::json!({"path": "src/a.txt"})),
+        text_turn("Not done: all"),
+    ]
+}
+
+async fn report_of(e: &Env, root: &std::path::Path) -> (TaskStatus, String) {
+    let id = e.mgr.delegate(req(root)).await.unwrap();
+    let s = e.mgr.wait(&id, 5).await.unwrap();
+    (s.status, s.report.unwrap())
+}
+
+#[tokio::test]
+async fn the_context_window_the_server_reports_reaches_the_task() {
+    let b = Arc::new(ScriptedBackend::new(read_then_account()).with_context_length(120));
+    let e = env(b);
+    let p = git_project();
+    let (status, report) = report_of(&e, p.path()).await;
+    assert_eq!(status, TaskStatus::GaveUp, "{report}");
+    assert!(report.contains("120 token context"), "{report}");
+}
+
+#[tokio::test]
+async fn a_configured_context_length_wins_over_the_server() {
+    let b = Arc::new(ScriptedBackend::new(read_then_account()).with_context_length(1_000_000));
+    let mut config = Config::default();
+    config.llm.context_length = 120;
+    let e = env_with(b, config);
+    let p = git_project();
+    let (status, report) = report_of(&e, p.path()).await;
+    assert_eq!(status, TaskStatus::GaveUp, "{report}");
+    assert!(report.contains("120 token context"), "{report}");
+}

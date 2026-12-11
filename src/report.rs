@@ -34,7 +34,7 @@ pub enum VerifyContext {
     Normal,
     /// Verify ran once after the tool-call limit stopped the model.
     AfterToolLimit,
-    /// Verify ran once after a repeated call stopped the model.
+    /// Verify ran once after a repeated call or a full context window stopped the model.
     AfterStop,
     /// The task time limit stopped it; verify was skipped.
     TimeLimit,

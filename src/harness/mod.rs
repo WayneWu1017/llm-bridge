@@ -41,8 +41,7 @@ pub struct TaskInput {
     pub timeout_secs: u64,
     /// Set when this run continues an earlier one (`continue_task`).
     pub resume: Option<Resume>,
-    /// The model's context window in tokens, learned before the run; nothing reads it yet.
-    #[allow(dead_code)]
+    /// The model's context window in tokens, learned before the run; None = unknown.
     pub context_window: Option<u64>,
 }
 

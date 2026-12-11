@@ -117,3 +117,73 @@ async fn finish_in_the_batch_of_the_fifth_repeat_still_finishes() {
     );
     assert!(out.report.contains("1/3 verify attempts"), "{}", out.report);
 }
+
+fn windowed(e: &Env, window: u64) -> TaskInput {
+    let mut i = input(e, None);
+    i.context_window = Some(window);
+    i
+}
+
+fn read() -> Result<ChatOutcome, LlmError> {
+    tool_turn("read_file", json!({"path": "src/a.txt"}))
+}
+
+#[tokio::test]
+async fn stops_at_ninety_percent_of_the_window() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![read(), text_turn("Not done: all")]);
+    let (out, _) = run_input(&e, &b, windowed(&e, 120), limits()).await;
+    assert_eq!(out.status, TaskStatus::GaveUp, "{}", out.report);
+    assert!(
+        out.report.contains("110 of the model's 120 token context"),
+        "{}",
+        out.report
+    );
+    assert!(
+        out.report.contains("Do not use continue_task"),
+        "{}",
+        out.report
+    );
+    assert!(out.report.contains("Not done: all"), "{}", out.report);
+    assert_consistent(&saved(&e));
+}
+
+#[tokio::test]
+async fn reminds_once_at_seventy_five_percent() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![read(), list(), finish()]);
+    let (out, _) = run_input(&e, &b, windowed(&e, 140), limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+    let n = saved(&e)
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("78% of the context window"))
+        })
+        .count();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn finish_in_the_crossing_turn_still_finishes() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![finish()]);
+    let (out, _) = run_input(&e, &b, windowed(&e, 120), limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+}
+
+#[tokio::test]
+async fn no_usage_means_no_guard() {
+    let e = env();
+    let silent = |r: Result<ChatOutcome, LlmError>| {
+        r.map(|mut o| {
+            o.prompt_tokens = 0;
+            o.completion_tokens = 0;
+            o
+        })
+    };
+    let b = ScriptedBackend::new(vec![silent(read()), silent(finish())]);
+    let (out, _) = run_input(&e, &b, windowed(&e, 1), limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+}
