@@ -528,6 +528,7 @@ async fn e2e_server_texts_tell_what_to_delegate() {
         "a command can check it",
         "needs_input",
         "ask the user first",
+        "decisions already made, otherwise",
     ] {
         assert!(info.contains(word), "{word}");
     }
@@ -535,6 +536,10 @@ async fn e2e_server_texts_tell_what_to_delegate() {
     let tools = h.client.list_all_tools().await.unwrap();
     let delegate = tools.iter().find(|t| t.name == "delegate_task").unwrap();
     let description = delegate.description.as_deref().unwrap();
+    assert!(
+        description.contains("bigger than a small edit"),
+        "{description}"
+    );
     assert!(
         description.contains("verify command can check"),
         "{description}"

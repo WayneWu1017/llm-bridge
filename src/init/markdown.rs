@@ -26,7 +26,7 @@ pub fn guidance() -> String {
         "  - Anything else: call `await_task` with the task id.",
         "- The report is compact on purpose. Spot-check the listed files with `git diff` instead of re-reading everything. A passing verify says nothing about what it does not cover, so when the local model also wrote the tests, read them.",
         "- On `gave_up` or `verify_failed`, read the report. If the diff heads the right way, call `continue_task` with the task id (add an `instruction` if it needs steering) instead of starting over: it keeps the files already changed and what the local model already read. It also works for a small follow-up after `success`.",
-        "- On `needs_input` the local model has paused with a `question`. Answer with `continue_task`, putting the answer in `instruction`. Answer it yourself when you know; ask the user first when only they can decide.",
+        "- On `needs_input` the local model has paused with a `question`. Answer with `continue_task`, putting the answer in `instruction`. Answer it yourself when the answer follows from what the user asked, the code or decisions already made; otherwise ask the user first.",
         "- If the change is wrong, call `revert_task`, then fix it yourself or delegate again with a sharper task.",
     ]
     .join("\n")
@@ -254,6 +254,7 @@ mod tests {
             "needs no questions",
             "`needs_input`",
             "ask the user first",
+            "follows from what the user asked",
             "read them",
         ] {
             assert!(g.contains(word), "{word}");
