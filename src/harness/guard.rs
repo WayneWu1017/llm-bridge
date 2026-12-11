@@ -1,5 +1,7 @@
 //! Stops the model from repeating a call that keeps giving the same result.
 
+use serde_json::Value;
+
 /// What the loop should do about one executed tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Repeat {
@@ -12,7 +14,7 @@ pub(super) enum Repeat {
 /// A successful edit clears the counts; `finish` and `run_check` are never counted.
 #[derive(Debug, Default)]
 pub(super) struct RepeatGuard {
-    /// (tool name, arguments, result) -> how often it happened in a row.
+    /// (tool name, arguments, result) -> how often it happened since the last file change.
     counts: Vec<((String, String, String), usize)>,
 }
 
@@ -30,7 +32,7 @@ impl RepeatGuard {
             self.counts.clear();
             return Repeat::Fine;
         }
-        let key = (name.to_string(), args.to_string(), result.to_string());
+        let key = (name.to_string(), canonical(args), result.to_string());
         let entry = self.counts.iter_mut().find(|(k, _)| *k == key);
         let count = match entry {
             Some((_, count)) => {
@@ -50,4 +52,21 @@ impl RepeatGuard {
             Repeat::Fine
         }
     }
+}
+
+/// `args` with sorted keys and no extra spaces, so the same call written differently
+/// compares equal. Text that is not JSON is compared as it is.
+fn canonical(args: &str) -> String {
+    fn sorted(v: Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.into_iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Value::Object(entries.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(sorted).collect()),
+            other => other,
+        }
+    }
+    serde_json::from_str(args).map_or_else(|_| args.to_string(), |v| sorted(v).to_string())
 }

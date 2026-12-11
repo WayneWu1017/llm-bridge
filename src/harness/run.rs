@@ -74,6 +74,7 @@ pub async fn run_task(
             run: input.resume.as_ref().map_or(0, |r| r.run),
             continued_from: input.resume.as_ref().map(|r| r.previous_status),
             max_tool_calls: input.max_tool_calls,
+            context_window: input.context_window,
             max_verify_attempts: limits.max_verify_attempts,
             reasoning_effort: input.reasoning_effort.clone(),
             model: input.model.clone(),
@@ -99,7 +100,7 @@ pub async fn run_task(
     run.stats.verify_context = match run.stop {
         Some(StopReason::TimeLimit) => VerifyContext::TimeLimit,
         Some(StopReason::ToolLimit | StopReason::Repeat | StopReason::ContextFull) => {
-            // The model ran out of tool calls: still tell the caller whether its edits work.
+            // The model was stopped before finishing: still tell the caller whether its edits work.
             let changed = !compute_changes(&run.sb, &run.rec.touched()).is_empty();
             if let (true, Some(cmd)) = (changed, input.verify.as_deref()) {
                 let remaining = Duration::from_secs(input.timeout_secs)
@@ -165,7 +166,7 @@ pub(super) struct Run {
     stats: RunStats,
     last_verify: Option<VerifyResult>,
     note: String,
-    /// What the model says it finished and did not, asked for once when it ran out of tool calls.
+    /// What the model says it finished and did not, asked for once when it is stopped.
     account: String,
     progress: ProgressSink,
     stop: Option<StopReason>,
@@ -515,7 +516,7 @@ Stop exploring: make the remaining edits now and call finish.",
         self.progress.update(|p| p.context_tokens = context);
     }
 
-    /// One last turn without tools, so a task that ran out of tool calls says what it finished
+    /// One last turn without tools, so a task that is stopped says what it finished
     /// and what it did not. Best effort: a failed or cancelled turn, or an empty answer, gives
     /// "" and the report keeps only the plain note. The turn is not saved in the conversation.
     async fn ask_what_is_left(

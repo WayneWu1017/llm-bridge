@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::multi_tool_turn;
+use crate::testing::{multi_tool_turn, raw_tool_turn};
 
 const NUDGE_TEXT: &str = "same list_dir call 3 times";
 
@@ -195,4 +195,39 @@ async fn a_failed_edit_between_repeats_keeps_the_count() {
     let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
     assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
     assert_eq!(nudges(&e), 1);
+}
+
+#[tokio::test]
+async fn reordered_arguments_are_the_same_call() {
+    let e = env();
+    let call = |args: &str| raw_tool_turn("list_dir", args);
+    let b = ScriptedBackend::new(vec![
+        call(r#"{"path": "src", "n": 1}"#),
+        call(r#"{"n": 1, "path": "src"}"#),
+        call(r#"{ "path":"src","n":1 }"#),
+        finish(),
+    ]);
+    let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+    assert_eq!(out.status, TaskStatus::Success, "{}", out.report);
+    assert_eq!(nudges(&e), 1);
+}
+
+#[tokio::test]
+async fn the_report_shows_the_window_the_guard_uses() {
+    let e = env();
+    let b = ScriptedBackend::new(vec![finish()]);
+    let (out, _) = run_input(&e, &b, windowed(&e, 262_144), limits()).await;
+    assert!(
+        out.report.contains("peak context 100 of 262.1k tokens"),
+        "{}",
+        out.report
+    );
+
+    let b = ScriptedBackend::new(vec![finish()]);
+    let (out, _) = run_input(&e, &b, input(&e, None), limits()).await;
+    assert!(
+        out.report.contains("peak context 100 tokens"),
+        "{}",
+        out.report
+    );
 }

@@ -229,7 +229,7 @@ note: parse_percent now returns Result ...
 - When few tool calls or little time remain, the local model gets one reminder to stop exploring and wrap up.
 - If the tool calls run out and files were changed, llm-bridge still runs verify once, and the report says `(run after the tool-call limit)`. If verify passes, the status is `success` and the `note` says the model did not call finish itself, so the work may be incomplete and should be checked against the diff; if it fails, the status stays `gave_up`. Verify is not run when the task stops because time ran out.
 - The 3rd identical call (same tool, same arguments and same result, with no file changed in between) gets one reminder to do something different; the 5th stops the task as `gave_up`.
-- At 75% of the model's context window the model gets one reminder to wrap up; at 90% the task stops as `gave_up` and should not be continued (delegate the remaining work as a new task). The window comes from `[llm] context_length`, else from the server's `/models`; without it there is no such guard.
+- At 75% of the model's context window the model gets one reminder to wrap up; at 90% the task stops as `gave_up` and should not be continued (delegate the remaining work as a new task). The window comes from `[llm] context_length`, else from the server's `/models`; without it there is no such guard. The report shows it as `peak context X of Y tokens`. If your server reports one total shared by several slots (llama.cpp `--parallel`), set `context_length` yourself.
 - `prompt computed … (cache hit …%)` at the end of the `local model:` line is how much prompt the local GPU actually computed and the prefix cache hit rate. It is omitted if any turn reported no cache information.
 - For files over 256 KiB, `read_file` refuses a call without `start_line` / `end_line` and tells the model to locate the spot with `grep` first. `grep` truncates matching lines longer than 300 characters. `node_modules` is not blocked (some frameworks keep their documentation there).
 
@@ -253,7 +253,7 @@ Every `await_task` makes the cloud agent re-read the whole conversation, so poll
 
 - After planning (brainstorming, writing a plan), execute it in a fresh conversation. The cloud model re-reads the whole conversation every turn, so dropping the context from 180k to 30–50k cuts the cost per turn by 3 to 4 times.
 - Accept work based on verify and a `git diff --stat` spot check; there is no need to read whole files into the cloud context.
-- Use `max_tool_calls: 15` for a small single-file change and 30–40 for several files. When a task hits the limit, resume it with `continue_task` instead of delegating again.
+- Use `max_tool_calls: 30` for a single-file change and leave it unset for anything bigger. When a task hits the limit, resume it with `continue_task` instead of delegating again.
 - Delegate big pieces, not small ones. For about 40 lines or less, one `edit_file` by the cloud agent is cheaper than writing a spec, waiting and reading the report. Good candidates are single tasks with a clear interface, 300+ lines of output, or many repetitive tests.
 - Put tests and implementation in the same task rather than delegating "red" and then "green", unless you really need to see the failing state first. Splitting doubles the round trips.
 - The local model sometimes gets things wrong (bit fields, unfamiliar syntax). Still read the verify result and spot-check `git diff`; do not skip it just because the work was delegated.
