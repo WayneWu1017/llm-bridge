@@ -75,6 +75,8 @@ pub struct RunStats {
     pub check_calls: u32,
     /// Whether the last `run_check` that ran passed; None when none ran.
     pub last_check_passed: Option<bool>,
+    /// The question the task paused on; set when the task ends NeedsInput.
+    pub question: Option<String>,
 }
 
 /// Compare each touched file's original content with what is on disk now.
@@ -146,6 +148,9 @@ pub fn render(
         format!("task: {task_id}"),
         format!("status: {}", status.as_str()),
     ];
+    if let Some(q) = &stats.question {
+        lines.push(format!("question: {q}"));
+    }
     if changes.is_empty() {
         lines.push("changed: (none)".into());
     } else {

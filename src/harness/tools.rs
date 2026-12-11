@@ -112,6 +112,21 @@ pub fn local_tool_defs(has_deps: bool) -> Vec<ToolDef> {
     ]
 }
 
+/// Definition of the `ask_cloud` tool: one question, paused until the answer arrives.
+pub fn ask_cloud_tool_def() -> ToolDef {
+    ToolDef {
+        name: "ask_cloud".into(),
+        description: "Pause the task and ask the cloud agent that gave it to you one question. \
+Look in the repository first. Ask only when the answer is not there and a wrong guess would \
+waste the work, such as a decision about behaviour that the task leaves open. The task stops \
+until the answer arrives, and you have very few questions."
+            .into(),
+        parameters: json!({"type": "object", "properties": {
+            "question": {"type": "string", "description": "The one question to ask"}
+        }, "required": ["question"]}),
+    }
+}
+
 /// Definition of the `run_check` tool: no parameters, the command comes from the project.
 pub fn check_tool_def() -> ToolDef {
     ToolDef {

@@ -19,6 +19,8 @@ pub enum TaskStatus {
     Error,
     Cancelled,
     Interrupted,
+    /// The model paused the task with an `ask_cloud` question; it waits for the answer.
+    NeedsInput,
 }
 
 impl TaskStatus {
@@ -36,6 +38,7 @@ impl TaskStatus {
             TaskStatus::Error => "error",
             TaskStatus::Cancelled => "cancelled",
             TaskStatus::Interrupted => "interrupted",
+            TaskStatus::NeedsInput => "needs_input",
         }
     }
 }

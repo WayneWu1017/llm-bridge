@@ -96,6 +96,8 @@ pub struct Limits {
     pub max_verify_attempts: u32,
     /// How many times one task may call `run_check`.
     pub max_check_calls: u32,
+    /// How often one task may pause to ask the cloud agent with `ask_cloud`; 0 = never.
+    pub max_questions: u32,
     /// Timeout of one `run_check` (also capped by the time the task has left).
     pub check_timeout_secs: u64,
     pub task_timeout_secs: u64,
@@ -132,6 +134,7 @@ impl Default for Limits {
             max_tool_calls: 120,
             max_verify_attempts: 3,
             max_check_calls: 6,
+            max_questions: 1,
             check_timeout_secs: 300,
             task_timeout_secs: 3600,
             request_timeout_secs: 600,
