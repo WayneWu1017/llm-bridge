@@ -52,6 +52,8 @@ pub struct WebUse {
     pub kind: WebKind,
     /// The query, or the address of the page.
     pub arg: String,
+    /// False when llm-bridge refused the call, so nothing left the computer.
+    pub sent: bool,
     /// Why it failed; None = it was answered.
     pub error: Option<String>,
 }
@@ -161,12 +163,16 @@ pub(crate) fn one_line(s: &str) -> String {
     )
 }
 
-/// What the local model sent out, so the reader can see what left the computer.
+/// A model that keeps trying must not fill the report.
+const MAX_REFUSED_LINES: usize = 5;
+const MAX_REFUSED_CHARS: usize = 200;
+
+/// What the local model sent out or tried to, so the reader can see what left the computer.
 fn web_lines(web: &[WebUse], lines: &mut Vec<String>) {
     if web.is_empty() {
         return;
     }
-    let count = |kind| web.iter().filter(|u| u.kind == kind).count();
+    let count = |kind| web.iter().filter(|u| u.sent && u.kind == kind).count();
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     lines.push(format!(
@@ -175,16 +181,32 @@ fn web_lines(web: &[WebUse], lines: &mut Vec<String>) {
         plural(count(WebKind::Fetch), "page", "pages")
     ));
     // Both texts come from the model or the web: neither may start a line of its own.
+    let mut refused = 0;
     for u in web {
+        let mut arg = one_line(&u.arg);
+        if !u.sent {
+            refused += 1;
+            if refused > MAX_REFUSED_LINES {
+                continue;
+            }
+            if let Some((end, _)) = arg.char_indices().nth(MAX_REFUSED_CHARS) {
+                arg.truncate(end);
+                arg.push('…');
+            }
+        }
         let kind = match u.kind {
             WebKind::Search => "search",
             WebKind::Fetch => "fetch",
         };
-        let failed = match &u.error {
+        let outcome = match &u.error {
+            _ if !u.sent => " (refused, not sent)".to_string(),
             Some(e) => format!(" (failed: {})", one_line(e)),
             None => String::new(),
         };
-        lines.push(format!("  {kind}: {}{failed}", one_line(&u.arg)));
+        lines.push(format!("  {kind}: {arg}{outcome}"));
+    }
+    if refused > MAX_REFUSED_LINES {
+        lines.push(format!("  {} more refused", refused - MAX_REFUSED_LINES));
     }
 }
 

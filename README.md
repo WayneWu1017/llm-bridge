@@ -100,7 +100,7 @@ Then use your cloud agent as usual. It delegates on its own any implementation w
 
 ## Safety
 
-- The local model can only read and write files inside the project root (plus read-only access to dependency sources), and cannot touch `.git/` or `.llm-bridge/`. It cannot change files that run commands (`.llm-bridge.toml`, `.mcp.json`, `.claude/`, `.codex/`, `.agents/`, `.vscode/`).
+- The local model can only read and write files inside the project root (plus read-only access to dependency sources), and cannot touch `.git/` or `.llm-bridge/`. It cannot change files that run commands or instruct your agents (`.llm-bridge.toml`, `.mcp.json`, `.vscode/`, `.claude/`, `.codex/`, `.agents/`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`; see the [full list](docs/usage.md#what-the-local-model-can-do)).
 - The local model **cannot run commands**. llm-bridge runs only the `verify` and `check` commands you configured.
 - Changes are never committed automatically, and `revert_task` undoes a task.
 - The local model is offline unless you set an Exa key; with one it can search and read [trusted sites only](docs/usage.md#web-search-optional).

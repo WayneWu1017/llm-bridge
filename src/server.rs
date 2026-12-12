@@ -145,7 +145,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Delegate a coding task to the local model. Suited to any task bigger than a small edit (about 40 lines) whose completion a verify command can check (not only that it compiles), including features spanning several files. It reads the repo, edits files directly, runs the verify command and returns a compact report (status, changed files, verify result, note). The task can also end needs_input, carrying a question for you; answer it with continue_task. Returns 'running' with a task id if not done within wait_secs."
+        description = "Delegate a coding task to the local model. Suited to any task bigger than a small edit (about 40 lines) whose completion a verify command can check (not only that it compiles), including features spanning several files. It reads the repo, edits files directly, runs the verify command and returns a compact report (status, changed files, verify result, note). The task can also end needs_input, carrying a question for you; answer it with continue_task. It cannot change files that run commands or instruct agents (.llm-bridge.toml, .mcp.json and .vscode/ in the root; .claude/, .codex/, .agents/, CLAUDE.md, CLAUDE.local.md, AGENTS.md, AGENTS.override.md, GEMINI.md anywhere): edit those yourself and leave them out of the task. Returns 'running' with a task id if not done within wait_secs."
     )]
     async fn delegate_task(
         &self,

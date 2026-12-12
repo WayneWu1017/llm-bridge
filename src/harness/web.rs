@@ -69,7 +69,7 @@ impl Run {
         }
     }
 
-    /// A call refused here sends nothing, is not counted and is not reported.
+    /// A call refused here sends nothing and is not counted; the report still lists it.
     async fn try_web_call(
         &mut self,
         name: &str,
@@ -92,21 +92,19 @@ impl Run {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("missing '{key}'"))?;
-        let value = match kind {
-            WebKind::Search if value.chars().count() > MAX_QUERY_CHARS => {
-                return Err(format!(
-                    "the query is longer than {MAX_QUERY_CHARS} characters; send a shorter one, \
-such as the error message or the API name"
-                ));
+        let sent = self.stats.web.iter().filter(|u| u.sent && u.kind == kind);
+        let value = match allowed(kind, value, &web.sites, sent.count(), max) {
+            Ok(value) => value,
+            Err(why) => {
+                self.stats.web.push(WebUse {
+                    kind,
+                    arg: value.to_string(),
+                    sent: false,
+                    error: None,
+                });
+                return Err(why);
             }
-            WebKind::Search => value.to_string(),
-            WebKind::Fetch => web.sites.check(value)?.to_string(),
         };
-        if self.stats.web.iter().filter(|u| u.kind == kind).count() >= max as usize {
-            return Err(format!(
-                "{name} limit reached ({max}); work with what you have"
-            ));
-        }
         let timeout = time_left.clamp(Duration::from_secs(1), REQUEST_TIMEOUT);
         let result = match kind {
             WebKind::Search => web
@@ -123,10 +121,41 @@ such as the error message or the API name"
         self.stats.web.push(WebUse {
             kind,
             arg: value,
+            sent: true,
             error: result.as_ref().err().cloned(),
         });
         result
     }
+}
+
+/// What may be sent for `value`, after `sent` requests of this kind; or why it may not.
+fn allowed(
+    kind: WebKind,
+    value: &str,
+    sites: &SiteList,
+    sent: usize,
+    max: u32,
+) -> Result<String, String> {
+    let value = match kind {
+        WebKind::Search if value.chars().count() > MAX_QUERY_CHARS => {
+            return Err(format!(
+                "the query is longer than {MAX_QUERY_CHARS} characters; send a shorter one, \
+such as the error message or the API name"
+            ));
+        }
+        WebKind::Search => value.to_string(),
+        WebKind::Fetch => sites.check(value)?.to_string(),
+    };
+    if sent >= max as usize {
+        let name = match kind {
+            WebKind::Search => "web_search",
+            WebKind::Fetch => "web_fetch",
+        };
+        return Err(format!(
+            "{name} limit reached ({max}); work with what you have"
+        ));
+    }
+    Ok(value)
 }
 
 /// The hits on trusted sites, their addresses cleaned as `web_fetch` would clean them.
