@@ -65,6 +65,9 @@ enum Command {
         /// Use --api-key "" to clear it.
         #[arg(long)]
         api_key: Option<String>,
+        /// Key for the local model's web search (Exa). Use --exa-key "" to clear it.
+        #[arg(long)]
+        exa_key: Option<String>,
         /// Print the current settings (the API key only as set / not set).
         #[arg(long)]
         show: bool,
@@ -150,8 +153,9 @@ fn main() -> anyhow::Result<()> {
             base_url,
             model,
             api_key,
+            exa_key,
             show,
-        }) => run_config(server, base_url, model, api_key, show),
+        }) => run_config(server, base_url, model, api_key, exa_key, show),
         Some(Command::Guidance) => {
             println!("{}", setup::markdown::guidance());
             Ok(())
@@ -169,6 +173,7 @@ async fn run_config(
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    exa_key: Option<String>,
     show: bool,
 ) -> anyhow::Result<()> {
     // Checked before anything is read or written; the error lists the valid types.
@@ -183,6 +188,7 @@ async fn run_config(
             api_key,
             server,
         },
+        exa_key,
         show,
         interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
     };

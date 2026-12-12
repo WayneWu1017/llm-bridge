@@ -5,12 +5,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::config::{Config, LlmConfig, config_path};
-use crate::config_edit::{LlmEdits, apply_llm_edits, validate_base_url};
+use crate::config_edit::{LlmEdits, apply_llm_edits, apply_web_key, validate_base_url};
 use crate::llm::{LlmClient, LlmError};
 use crate::server_kind::ServerKind;
 
 pub struct ConfigArgs {
     pub edits: LlmEdits,
+    /// `--exa-key`: the key for the local model's web search; blank clears it.
+    pub exa_key: Option<String>,
     pub show: bool,
     /// stdin is a terminal, so questions can be asked.
     pub interactive: bool,
@@ -366,6 +368,7 @@ const USAGE: &str = "llm-bridge config: 沒有給任何值，而且這裡不是�
   llm-bridge config                      在終端機裡依序問 server 類型、base_url、api key、model
   llm-bridge config --server <strata|basalt|ollama|llamacpp|lmstudio|vllm|other> --base-url <URL> --model <NAME> --api-key <KEY>
                                          直接寫入給的值（可以只給其中幾個）
+  llm-bridge config --exa-key <KEY>      設定地端上網搜尋用的 Exa 金鑰（\"\" 清除）
   llm-bridge config --show               顯示目前生效的設定";
 
 /// The config as it reads with its `[llm].server` key left out and `kind` standing in for
@@ -410,9 +413,16 @@ pub async fn run(
     };
     if args.show {
         writeln!(out, "{}", show_text(&current.llm, &path))?;
+        let key = if current.web.exa_api_key.is_empty() {
+            "not set"
+        } else {
+            "set"
+        };
+        writeln!(out, "exa_api_key: {key}")?;
         return Ok(0);
     }
-    let mut edits = if !args.edits.is_empty() {
+    let web_only = args.edits.is_empty() && args.exa_key.is_some();
+    let mut edits = if !args.edits.is_empty() || web_only {
         args.edits
     } else if args.interactive {
         interactive_edits(&current.llm, input, out).await?
@@ -420,7 +430,7 @@ pub async fn run(
         eprintln!("{USAGE}");
         return Ok(1);
     };
-    if edits.is_empty() {
+    if edits.is_empty() && !web_only {
         writeln!(out, "沒有變更")?;
         return Ok(0);
     }
@@ -440,7 +450,16 @@ pub async fn run(
             return Ok(1);
         }
     };
-    let updated = match apply_llm_edits(existing.as_deref(), &edits) {
+    let edited = if web_only {
+        Ok(existing.clone().unwrap_or_default())
+    } else {
+        apply_llm_edits(existing.as_deref(), &edits)
+    };
+    let edited = edited.and_then(|text| match &args.exa_key {
+        Some(key) => apply_web_key(Some(&text), key),
+        None => Ok(text),
+    });
+    let updated = match edited {
         Ok(text) => text,
         Err(e) => {
             eprintln!("llm-bridge config: {}: {e}", path.display());
@@ -453,6 +472,10 @@ pub async fn run(
     write_config_file(&path, &updated)?;
     writeln!(out, "saved: {}", path.display())?;
     writeln!(out, "已經開著的 Claude Code / Codex 要重開，才會用新設定。")?;
+    // The model server's settings did not change: nothing to check.
+    if web_only {
+        return Ok(0);
+    }
 
     // Check with the values as they are now in the file.
     let saved = Config::load_from(&path)?;
