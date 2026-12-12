@@ -43,6 +43,7 @@ pub fn edit_file_many(
         )));
     }
     let abs = sb.resolve(path)?;
+    sb.check_writable(path, &abs)?;
     let bytes = std::fs::read(&abs)?;
     if looks_binary(&bytes) {
         return Err(ToolError::Binary(path.to_string()));
@@ -118,6 +119,7 @@ pub fn create_file(
     content: &str,
 ) -> Result<String, ToolError> {
     let abs = sb.resolve_new(path)?;
+    sb.check_writable(path, &abs)?;
     if std::fs::symlink_metadata(&abs).is_ok() {
         return Err(ToolError::Exists(path.to_string()));
     }
@@ -155,6 +157,7 @@ fn check_movable(sb: &Sandbox, path: &str) -> Result<std::path::PathBuf, ToolErr
         )));
     }
     let abs = sb.resolve(path)?;
+    sb.check_writable(path, &abs)?;
     if abs.is_dir() {
         return Err(ToolError::Invalid(format!(
             "'{path}' is a directory; use these tools on files: list_dir it and handle each file"
@@ -185,6 +188,7 @@ pub fn move_file(
 ) -> Result<String, ToolError> {
     let from_abs = check_movable(sb, from)?;
     let to_abs = sb.resolve_new(to)?;
+    sb.check_writable(to, &to_abs)?;
     // resolve_new canonicalizes an existing path, so the same file (whatever its
     // spelling or case) compares equal here, before the "already exists" check.
     if to_abs == from_abs {
@@ -261,6 +265,75 @@ mod tests {
 "
         );
         assert!(rec.touched().is_empty());
+    }
+
+    #[test]
+    fn writers_refuse_files_that_run_commands() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("src/a.rs"), "x").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        let mut protected = vec![
+            ".llm-bridge.toml",
+            ".mcp.json",
+            ".claude/settings.json",
+            ".codex/config.toml",
+            ".agents/x.json",
+            ".vscode/tasks.json",
+            ".MCP.json",
+        ];
+        // Windows opens the same file under these spellings.
+        if cfg!(windows) {
+            protected.extend([".mcp.json.", ".mcp.json ", ".mcp.json::$DATA"]);
+        }
+        let refused = |r: Result<String, ToolError>, p: &str| {
+            let e = r.expect_err(p).to_string();
+            assert!(e.contains("can run commands"), "{p}: {e}");
+        };
+        for p in &protected {
+            refused(create_file(&sb, &rec, p, "y"), p);
+            assert!(!d.path().join(p).exists(), "{p} was created");
+            refused(move_file(&sb, &rec, "src/a.rs", p), p);
+        }
+        for dir in [".claude", ".codex", ".agents", ".vscode"] {
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        for p in &protected[..6] {
+            std::fs::write(d.path().join(p), "x").unwrap();
+        }
+        for p in &protected {
+            // Where the spelling is a different file that does not exist, skip.
+            if !d.path().join(p).exists() {
+                continue;
+            }
+            refused(edit_file(&sb, &rec, p, "x", "y"), p);
+            refused(delete_file(&sb, &rec, p), p);
+            refused(move_file(&sb, &rec, p, "src/moved"), p);
+        }
+        for p in &protected[..6] {
+            assert_eq!(
+                std::fs::read_to_string(d.path().join(p)).unwrap(),
+                "x",
+                "{p}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("src/a.rs")).unwrap(),
+            "x"
+        );
+        assert!(rec.touched().is_empty());
+    }
+
+    #[test]
+    fn protected_names_elsewhere_are_ordinary_files() {
+        let (_d, sb) = project();
+        let (_x, _s, rec) = recorder(&sb);
+        for p in [
+            "docs/.mcp.json",
+            ".claude-notes.md",
+            ".llm-bridge.toml.example",
+        ] {
+            create_file(&sb, &rec, p, "y").unwrap_or_else(|e| panic!("{p}: {e}"));
+        }
     }
 
     fn revert(store: &TaskStore, rec: &TaskRecorder) -> crate::store::RevertReport {
