@@ -164,7 +164,8 @@ pub async fn run_verify_cancellable(
 fn shell_command(cmd: &str) -> tokio::process::Command {
     let mut c = tokio::process::Command::new("cmd");
     // raw_arg: hand the command line to cmd.exe untouched (no extra quoting).
-    c.arg("/C").raw_arg(cmd);
+    // /S makes cmd remove exactly the outer pair added here, so the command's own quotes stay.
+    c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
     c
 }
 
@@ -292,6 +293,24 @@ mod tests {
         assert_eq!(lines.len(), 30, "{}", r.tail);
         assert_eq!(lines.last().unwrap().trim(), "line 50");
         assert_eq!(lines[0].trim(), "line 21");
+    }
+
+    /// `cmd /C` alone drops the first and last quote of a line that starts with one and has
+    /// more than two, which breaks a quoted program path.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quoted_commands_keep_their_quotes() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("with space");
+        std::fs::create_dir(&dir).unwrap();
+        let bat = dir.join("env.bat");
+        std::fs::write(&bat, "@echo env-loaded").unwrap();
+        let bat = bat.display();
+        for cmd in [format!("\"{bat}\""), format!("\"{bat}\" && echo \"done\"")] {
+            let r = run_verify(&cmd, d.path(), Duration::from_secs(30), &[]).await;
+            assert!(r.passed, "{cmd}: {r:?}");
+            assert!(r.tail.contains("env-loaded"), "{cmd}: {r:?}");
+        }
     }
 
     #[tokio::test]

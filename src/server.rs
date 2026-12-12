@@ -28,6 +28,8 @@ pub struct DelegateParams {
     #[serde(default)]
     pub files: Option<Vec<String>>,
     /// Build/test command to verify the change; overrides the project's .llm-bridge.toml.
+    /// It already runs under `cmd /C` on Windows and `sh -c` elsewhere:
+    /// do not wrap it in another shell.
     #[serde(default)]
     pub verify: Option<String>,
     /// Seconds to wait for the result before returning "running" (default 45).

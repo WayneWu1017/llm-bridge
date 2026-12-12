@@ -549,4 +549,9 @@ async fn e2e_server_texts_tell_what_to_delegate() {
         description.contains("verify command can check"),
         "{description}"
     );
+    let schema = serde_json::to_string(&delegate.input_schema).unwrap();
+    assert!(
+        schema.contains("do not wrap it in another shell"),
+        "{schema}"
+    );
 }
