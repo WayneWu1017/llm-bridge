@@ -13,7 +13,7 @@ use crate::config::Limits;
 use crate::llm::{ChatBackend, ChatMessage, ChatOutcome, ChatRequest, StreamPhase};
 use crate::progress::{Phase, ProgressSink};
 use crate::prompt::{system_prompt, task_message};
-use crate::report::{RunStats, VerifyContext, compute_changes, render};
+use crate::report::{RunStats, VerifyContext, compute_changes, one_line, render};
 use crate::sandbox::Sandbox;
 use crate::store::{TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::truncate_output;
@@ -462,6 +462,7 @@ impl Run {
                 // Acted on after the batch, so `finish` can still end the task.
                 if repeat == Repeat::Stop {
                     let args: String = call.function.arguments.chars().take(200).collect();
+                    let args = one_line(&args);
                     stuck = Some(format!("{} {args}", call.function.name));
                 }
                 logged.push(json!({

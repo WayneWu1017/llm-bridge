@@ -114,7 +114,11 @@ such as the error message or the API name"
                 .search(&value, web.sites.entries(), timeout)
                 .await
                 .map(|hits| search_text(&hits, &web.sites)),
-            WebKind::Fetch => web.client.contents(&value, timeout).await.map(page_text),
+            WebKind::Fetch => web.client.contents(&value, timeout).await.and_then(|page| {
+                // The cache may hold what a redirect led to: check that address too.
+                web.sites.check(&page.url)?;
+                Ok(page_text(page))
+            }),
         };
         self.stats.web.push(WebUse {
             kind,

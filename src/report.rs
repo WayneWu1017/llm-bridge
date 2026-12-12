@@ -153,6 +153,14 @@ pub fn compute_changes(
     out
 }
 
+/// `s` without anything that would end its line.
+pub(crate) fn one_line(s: &str) -> String {
+    s.replace("\r\n", " ").replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
+}
+
 /// What the local model sent out, so the reader can see what left the computer.
 fn web_lines(web: &[WebUse], lines: &mut Vec<String>) {
     if web.is_empty() {
@@ -167,12 +175,6 @@ fn web_lines(web: &[WebUse], lines: &mut Vec<String>) {
         plural(count(WebKind::Fetch), "page", "pages")
     ));
     // Both texts come from the model or the web: neither may start a line of its own.
-    let one_line = |s: &str| {
-        s.replace("\r\n", " ").replace(
-            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-            " ",
-        )
-    };
     for u in web {
         let kind = match u.kind {
             WebKind::Search => "search",

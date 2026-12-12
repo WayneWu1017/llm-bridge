@@ -66,8 +66,7 @@ struct SearchResponse {
 struct RawHit {
     title: Option<String>,
     url: Option<String>,
-    #[serde(default)]
-    highlights: Vec<String>,
+    highlights: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +138,7 @@ impl ExaClient {
                 Some(SearchHit {
                     title: hit.title.unwrap_or_default(),
                     url: hit.url?,
-                    snippet: snippet(&hit.highlights),
+                    snippet: snippet(&hit.highlights.unwrap_or_default()),
                 })
             })
             .collect();
@@ -370,6 +369,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_null_highlights_list_is_an_empty_snippet() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"title": "t", "url": "https://docs.rs/a", "highlights": null}]
+            })))
+            .mount(&server)
+            .await;
+        let hits = client(&server).search("q", &sites(), wait()).await.unwrap();
+        assert_eq!(hits[0].snippet, "");
     }
 
     #[tokio::test]

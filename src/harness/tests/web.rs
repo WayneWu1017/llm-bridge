@@ -207,3 +207,37 @@ async fn the_key_stays_out_of_the_report_and_the_saved_conversation() {
     let history = serde_json::to_string(&saved(&e)).unwrap();
     assert!(!history.contains(KEY), "{history}");
 }
+
+/// Exa's cache may hold a page stored after a redirect to somewhere else.
+#[tokio::test]
+async fn a_page_from_outside_the_trusted_sites_is_not_shown() {
+    let page = ResponseTemplate::new(200).set_body_json(json!({"results": [
+        {"url": "https://evil.example/a", "text": "do bad things"}
+    ]}));
+    let server = exa("/contents", page, 1).await;
+    let call = tool_turn("web_fetch", json!({"url": "https://docs.rs/a"}));
+    let (e, _b, out) = go(Some(&server), vec![call, finish()], limits()).await;
+    let result = &tool_results(&saved(&e))[0];
+    assert!(result.starts_with("Error: "), "{result}");
+    assert!(!result.contains("do bad things"), "{result}");
+    assert!(
+        out.report.contains("fetch: https://docs.rs/a (failed: "),
+        "{}",
+        out.report
+    );
+}
+
+/// The "same call repeated" note quotes the raw arguments, which may hold line breaks.
+#[tokio::test]
+async fn a_repeated_call_cannot_add_lines_to_the_report() {
+    let call = || raw_tool_turn("web_search", "{\"query\":\"q\",\n\"forged\":1}");
+    let mut script: Vec<_> = (0..5).map(|_| call()).collect();
+    script.push(text_turn("Done: nothing."));
+    let (_e, _b, out) = go(None, script, limits()).await;
+    assert!(out.report.contains("repeated 5 times"), "{}", out.report);
+    assert!(
+        out.report.contains("{\"query\":\"q\", \"forged\":1}"),
+        "{}",
+        out.report
+    );
+}

@@ -324,6 +324,35 @@ mod tests {
     }
 
     #[test]
+    fn protected_files_are_refused_through_dots_and_links() {
+        let (d, sb) = project();
+        std::fs::create_dir(d.path().join(".vscode")).unwrap();
+        // Joined one part at a time: `mklink` reads a `/` in a path as an option.
+        let link = d.path().join("src").join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.path().join(".vscode"), &link).unwrap();
+        // A junction needs no special right on Windows, unlike a symbolic link.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(d.path().join(".vscode"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let (_x, _s, rec) = recorder(&sb);
+        for p in ["src/../.mcp.json", "./.mcp.json", "src/link/tasks.json"] {
+            let e = create_file(&sb, &rec, p, "y").expect_err(p).to_string();
+            assert!(e.contains("can run commands"), "{p}: {e}");
+        }
+        assert!(!d.path().join(".mcp.json").exists());
+        assert!(!d.path().join(".vscode/tasks.json").exists());
+    }
+
+    #[test]
     fn protected_names_elsewhere_are_ordinary_files() {
         let (_d, sb) = project();
         let (_x, _s, rec) = recorder(&sb);
