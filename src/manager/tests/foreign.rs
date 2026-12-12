@@ -87,24 +87,37 @@ async fn heartbeat_never_overwrites_finished_state() {
 
 #[tokio::test]
 async fn heartbeat_persists_progress() {
+    // The model never answers in time, so the task stays busy until it is cancelled.
     let b = Arc::new(
         ScriptedBackend::new(vec![tool_turn("finish", json!({"summary": "a"}))])
-            .with_delay(Duration::from_millis(500)),
+            .with_delay(Duration::from_secs(60)),
     );
     let mut e = env(b);
     e.mgr = e.mgr.with_heartbeat(Duration::from_millis(50));
     let p = git_project();
     let id = e.mgr.delegate(req(p.path())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let s = e.store.load(&id).unwrap().unwrap();
+    // Wait for the write instead of a fixed time: on a slow machine the task can hold
+    // the runtime's only thread while it starts.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let s = loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let s = e.store.load(&id).unwrap().unwrap();
+        let asking_model = s
+            .progress
+            .as_ref()
+            .is_some_and(|p| matches!(p.phase, Phase::ModelThinking | Phase::ModelWriting));
+        if asking_model {
+            break s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no progress on disk: {:?}",
+            s.progress
+        );
+    };
     assert_eq!(s.status, TaskStatus::Running);
     assert!(now_secs() - s.heartbeat_at <= 2);
-    let phase = s.progress.expect("progress on disk").phase;
-    assert!(
-        matches!(phase, Phase::ModelThinking | Phase::ModelWriting),
-        "{phase:?}"
-    );
-    e.mgr.wait(&id, 10).await.unwrap();
+    e.mgr.cancel(&id).await.unwrap();
 }
 
 #[tokio::test]
