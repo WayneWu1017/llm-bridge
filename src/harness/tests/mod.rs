@@ -18,6 +18,7 @@ mod history;
 mod limits;
 mod run_check;
 mod todo;
+mod web;
 
 struct Env {
     proj: tempfile::TempDir,
@@ -57,6 +58,7 @@ fn input(e: &Env, verify: Option<&str>) -> TaskInput {
         timeout_secs: 60,
         resume: None,
         context_window: None,
+        web: None,
     }
 }
 

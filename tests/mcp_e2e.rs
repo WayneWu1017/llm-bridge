@@ -226,6 +226,7 @@ async fn e2e_bridge_status_reports_model() {
     let t = text(&r);
     assert!(t.contains("reachable"), "{t}");
     assert!(t.contains("iq3_s"), "{t}");
+    assert!(t.contains("web search: off (no Exa key)"), "{t}");
 }
 
 #[tokio::test]

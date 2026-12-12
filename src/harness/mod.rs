@@ -43,6 +43,8 @@ pub struct TaskInput {
     pub resume: Option<Resume>,
     /// The model's context window in tokens, learned before the run; None = unknown.
     pub context_window: Option<u64>,
+    /// Set when this task may search the web; None = the web tools are not offered.
+    pub web: Option<crate::web::WebAccess>,
 }
 
 /// An earlier run's conversation, to be continued with a new instruction.
@@ -68,6 +70,7 @@ mod guard;
 mod run;
 mod todo;
 mod tools;
+mod web;
 
 pub(crate) use run::awaits_answer;
 pub use run::{limit_reminder, run_task};

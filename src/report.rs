@@ -40,6 +40,22 @@ pub enum VerifyContext {
     TimeLimit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebKind {
+    Search,
+    Fetch,
+}
+
+/// One request the local model sent to the web.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebUse {
+    pub kind: WebKind,
+    /// The query, or the address of the page.
+    pub arg: String,
+    /// Why it failed; None = it was answered.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunStats {
     pub model_turns: u32,
@@ -77,6 +93,8 @@ pub struct RunStats {
     pub last_check_passed: Option<bool>,
     /// The question the task paused on; set when the task ends NeedsInput.
     pub question: Option<String>,
+    /// Every web request of this run, in order.
+    pub web: Vec<WebUse>,
 }
 
 /// Compare each touched file's original content with what is on disk now.
@@ -133,6 +151,39 @@ pub fn compute_changes(
         });
     }
     out
+}
+
+/// What the local model sent out, so the reader can see what left the computer.
+fn web_lines(web: &[WebUse], lines: &mut Vec<String>) {
+    if web.is_empty() {
+        return;
+    }
+    let count = |kind| web.iter().filter(|u| u.kind == kind).count();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    lines.push(format!(
+        "web: {}, {}",
+        plural(count(WebKind::Search), "search", "searches"),
+        plural(count(WebKind::Fetch), "page", "pages")
+    ));
+    // Both texts come from the model or the web: neither may start a line of its own.
+    let one_line = |s: &str| {
+        s.replace("\r\n", " ").replace(
+            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+            " ",
+        )
+    };
+    for u in web {
+        let kind = match u.kind {
+            WebKind::Search => "search",
+            WebKind::Fetch => "fetch",
+        };
+        let failed = match &u.error {
+            Some(e) => format!(" (failed: {})", one_line(e)),
+            None => String::new(),
+        };
+        lines.push(format!("  {kind}: {}{failed}", one_line(&u.arg)));
+    }
 }
 
 pub fn render(
@@ -201,6 +252,7 @@ pub fn render(
         };
         lines.push(format!("checks: {} (last: {last})", stats.check_calls));
     }
+    web_lines(&stats.web, &mut lines);
     if let (true, Some(prev)) = (stats.run >= 2, stats.continued_from) {
         lines.push(format!(
             "run: {} (continued; run {} ended {})",
