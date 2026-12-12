@@ -100,7 +100,7 @@ llm-bridge uninit            # 移除 init 加過的所有東西
 
 ## 安全性
 
-- 地端模型只能讀寫專案根目錄內的檔案（另可唯讀查看相依套件原始碼），碰不到 `.git/` 和 `.llm-bridge/`。能執行指令的設定檔（`.llm-bridge.toml`、`.mcp.json`、`.claude/`、`.codex/`、`.agents/`、`.vscode/`）也不能改。
+- 地端模型只能讀寫專案根目錄內的檔案（另可唯讀查看相依套件原始碼），碰不到 `.git/` 和 `.llm-bridge/`。能執行指令或指揮 agent 的檔案（`.llm-bridge.toml`、`.mcp.json`、`.vscode/`、`.claude/`、`.codex/`、`.agents/`、`CLAUDE.md`、`AGENTS.md`、`GEMINI.md`，[完整清單](docs/usage.zh-TW.md#地端模型能做的事)）也不能改。
 - 地端模型**不能執行任何指令**。只有你設定的 `verify` 和 `check` 指令會由 llm-bridge 執行。
 - 修改不會自動 commit；不滿意可以用 `revert_task` 還原。
 - 沒設 Exa 金鑰，地端模型不上網；設了之後只能搜尋和讀[信任網站](docs/usage.zh-TW.md#上網搜尋選配)。

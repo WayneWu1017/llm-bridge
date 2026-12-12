@@ -145,7 +145,36 @@ async fn a_refused_call_sends_nothing_and_is_not_counted() {
     assert!(results[0].starts_with("Error: refused"), "{}", results[0]);
     assert!(results[1].contains("300 characters"), "{}", results[1]);
     assert!(results[2].contains("missing 'query'"), "{}", results[2]);
-    assert!(!out.report.contains("web:"), "{}", out.report);
+    // Listed, so the reader sees what the model tried, but not counted. A call that
+    // names nothing is not an attempt.
+    let long = "q".repeat(200);
+    let listed = format!(
+        "web: 0 searches, 0 pages\n  fetch: https://evil.example/ (refused, not sent)\n  \
+search: {long}… (refused, not sent)\nwork:"
+    );
+    assert!(out.report.contains(&listed), "{}", out.report);
+}
+
+#[tokio::test]
+async fn many_refused_calls_stay_a_short_list() {
+    let server = exa("/contents", ResponseTemplate::new(200), 0).await;
+    let mut script: Vec<_> = (0..8)
+        .map(|i| {
+            tool_turn(
+                "web_fetch",
+                json!({"url": format!("https://evil.example/{i}")}),
+            )
+        })
+        .collect();
+    script.push(finish());
+    let (_e, _b, out) = go(Some(&server), script, limits()).await;
+    assert!(
+        out.report
+            .contains("evil.example/4 (refused, not sent)\n  3 more refused\n"),
+        "{}",
+        out.report
+    );
+    assert!(!out.report.contains("evil.example/5"), "{}", out.report);
 }
 
 #[tokio::test]
@@ -161,6 +190,11 @@ async fn the_search_after_the_limit_is_refused() {
     );
     assert!(
         out.report.contains("web: 5 searches, 0 pages"),
+        "{}",
+        out.report
+    );
+    assert!(
+        out.report.contains("  search: q5 (refused, not sent)"),
         "{}",
         out.report
     );

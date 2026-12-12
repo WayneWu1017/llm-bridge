@@ -132,6 +132,9 @@ fn parse_entry(entry: &str) -> Result<Entry, String> {
     {
         return Err(bad("the host has an unexpected character"));
     }
+    if host.starts_with('.') || host.ends_with('.') {
+        return Err(bad("the host starts or ends with a dot"));
+    }
     let path = match path {
         None => Vec::new(),
         Some(path) => {
@@ -293,7 +296,14 @@ mod tests {
 
     #[test]
     fn bad_entries_are_named() {
-        for e in ["https://github.com", "github.com:443", "", "a@b.com"] {
+        for e in [
+            "https://github.com",
+            "github.com:443",
+            "",
+            "a@b.com",
+            ".github.com",
+            "github.com.",
+        ] {
             let err = SiteList::parse(&[e.to_string()]).unwrap_err();
             assert!(err.contains(e), "{err}");
         }

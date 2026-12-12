@@ -353,6 +353,32 @@ mod tests {
     }
 
     #[test]
+    fn files_that_instruct_agents_are_refused_in_any_folder() {
+        let (d, sb) = project();
+        std::fs::write(d.path().join("CLAUDE.md"), "x").unwrap();
+        std::fs::write(d.path().join("src/a.rs"), "a").unwrap();
+        let (_x, _s, rec) = recorder(&sb);
+        for p in [
+            "sub/dir/AGENTS.md",
+            "GEMINI.md",
+            "CLAUDE.local.md",
+            "AGENTS.override.md",
+            "docs/claude.MD::$DATA",
+            "src/.claude/skills/x/SKILL.md",
+            "a/.codex/config.toml",
+            "a/.agents/rules/x.md",
+        ] {
+            let e = create_file(&sb, &rec, p, "y").expect_err(p).to_string();
+            assert!(e.contains("can run commands"), "{p}: {e}");
+        }
+        let e = edit_file(&sb, &rec, "CLAUDE.md", "x", "y").unwrap_err();
+        assert!(e.to_string().contains("can run commands"), "{e}");
+        let e = move_file(&sb, &rec, "src/a.rs", "src/CLAUDE.md").unwrap_err();
+        assert!(e.to_string().contains("can run commands"), "{e}");
+        assert_eq!(std::fs::read(d.path().join("CLAUDE.md")).unwrap(), b"x");
+    }
+
+    #[test]
     fn protected_names_elsewhere_are_ordinary_files() {
         let (_d, sb) = project();
         let (_x, _s, rec) = recorder(&sb);
@@ -360,6 +386,9 @@ mod tests {
             "docs/.mcp.json",
             ".claude-notes.md",
             ".llm-bridge.toml.example",
+            "docs/CLAUDE.md.bak",
+            "my-AGENTS.md",
+            "sub/.vscode/settings.json",
         ] {
             create_file(&sb, &rec, p, "y").unwrap_or_else(|e| panic!("{p}: {e}"));
         }

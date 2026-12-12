@@ -8,16 +8,27 @@ use crate::deps::{DepLookupError, DepRoots};
 /// llm-bridge's own folder in the project (task state, snapshots); off limits to the model.
 pub const BRIDGE_DIR: &str = ".llm-bridge";
 
+// The model may read the three groups below, never change them.
+
 /// Files and folders in the project root whose content a tool on this computer runs as
-/// commands. The model may read them, never change them.
-const PROTECTED: [&str; 6] = [
-    ".llm-bridge.toml",
-    ".mcp.json",
-    ".claude",
-    ".codex",
-    ".agents",
-    ".vscode",
+/// commands.
+const PROTECTED: [&str; 3] = [".llm-bridge.toml", ".mcp.json", ".vscode"];
+/// Folders a coding agent takes its settings and instructions from, at any depth.
+const AGENT_DIRS: [&str; 3] = [".claude", ".codex", ".agents"];
+/// Files a coding agent takes its instructions from, at any depth.
+const AGENT_FILES: [&str; 5] = [
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "GEMINI.md",
 ];
+
+/// Every protected name, for the text that tells the cloud agent about them.
+#[cfg(test)]
+pub(crate) fn protected_names() -> impl Iterator<Item = &'static str> {
+    PROTECTED.into_iter().chain(AGENT_DIRS).chain(AGENT_FILES)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
@@ -32,7 +43,7 @@ pub enum SandboxError {
     #[error("file or directory '{0}' does not exist")]
     NotFound(String),
     #[error(
-        "'{0}' can run commands on this computer, so the local model may not change it; leave it and say what it needs in your finish summary"
+        "'{0}' can run commands or instruct the agents on this computer, so the local model may not change it; leave it and say what it needs in your finish summary"
     )]
     Protected(String),
     #[error("dependency sources are read-only")]
@@ -154,18 +165,26 @@ impl Sandbox {
         Ok(full)
     }
 
-    /// Refuse to change a file that runs commands. `rel` is the path as given and `abs`
+    /// Refuse to change a file that runs commands or instructs an agent. `rel` is the path as given and `abs`
     /// what it resolved to; both are checked, so a symbolic link cannot hide either side.
     pub fn check_writable(&self, rel: &str, abs: &Path) -> Result<(), SandboxError> {
         let skip = self.root.components().count();
         let protected = |p: &Path| {
-            p.components().nth(skip).is_some_and(|c| {
-                // Windows also opens `name::$DATA`, `name.` and `name ` as `name`.
-                let name = c.as_os_str().to_string_lossy();
-                let name = name.split(':').next().unwrap_or_default();
-                let name = name.trim_end_matches(['.', ' ']);
-                PROTECTED.iter().any(|p| name.eq_ignore_ascii_case(p))
-            })
+            let names: Vec<String> = p
+                .components()
+                .skip(skip)
+                .map(|c| {
+                    // Windows also opens `name::$DATA`, `name.` and `name ` as `name`.
+                    let name = c.as_os_str().to_string_lossy();
+                    let name = name.split(':').next().unwrap_or_default();
+                    name.trim_end_matches(['.', ' ']).to_string()
+                })
+                .collect();
+            let listed =
+                |list: &[&str], name: &String| list.iter().any(|p| name.eq_ignore_ascii_case(p));
+            names.first().is_some_and(|n| listed(&PROTECTED, n))
+                || names.iter().any(|n| listed(&AGENT_DIRS, n))
+                || names.last().is_some_and(|n| listed(&AGENT_FILES, n))
         };
         if protected(&self.lexical(rel)?) || protected(abs) {
             return Err(SandboxError::Protected(rel.to_string()));

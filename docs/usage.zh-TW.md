@@ -76,6 +76,8 @@ web: 1 search, 1 page
   fetch: https://docs.rs/tokio/latest/tokio/
 ```
 
+被 llm-bridge 擋掉的呼叫（不在清單的網址、超過 300 字元的查詢、次數用完）也會列出，標成 `(refused, not sent)`。出現清單外的網址，可能是模型讀到的文字在指揮它，請看一下 diff。被擋的最多列 5 筆。
+
 **信任網站。** 預設是 `doc.rust-lang.org`、`docs.rs`、`developer.mozilla.org`、`docs.python.org`、`nodejs.org`、`typescriptlang.org`、`react.dev`、`go.dev`、`learn.microsoft.com`、`stackoverflow.com`、`github.com`，含子網域。只能讀 `https`，而且只讀得到 Exa 已經快取的頁面。清單和上限可以在全域設定改：
 
 ```toml
@@ -87,9 +89,9 @@ max_web_searches = 5   # 每次執行；0 = 沒有搜尋工具
 max_web_fetches = 5    # 每次執行；0 = 沒有讀網頁工具
 ```
 
-只想關掉某個專案的上網，在該專案的 `.llm-bridge.toml` 寫 `web = false`。專案檔案不能新增金鑰或網站。次數按一次執行算，`continue_task` 重新從零起算；在本機就被擋掉的呼叫（網址不在清單、查詢太長）不算次數。Exa 按請求計費：用預設上限，一個任務最多幾美分，Exa 每月有免費額度（以[官方價格頁](https://exa.ai/pricing)為準）。
+只想關掉某個專案的上網，在該專案的 `.llm-bridge.toml` 寫 `web = false`。專案檔案不能新增金鑰或網站。次數按一次執行算，`continue_task` 重新從零起算；被擋掉的呼叫不算次數。Exa 按請求計費：用預設上限，一個任務最多幾美分，Exa 每月有免費額度（以[官方價格頁](https://exa.ai/pricing)為準）。
 
-**消不掉的風險。** Stack Overflow 和 GitHub 任何人都能發文，裡面的文字可能試圖操縱模型（prompt injection）。llm-bridge 把網路內容標示為不可信、不讓模型改能執行指令的檔案，但模型寫的程式仍會被 `verify`、`check`（含建置腳本和測試）用你自己的權限執行。不能接受的專案請關掉上網。
+**消不掉的風險。** Stack Overflow 和 GitHub 任何人都能發文，裡面的文字可能試圖操縱模型（prompt injection）。llm-bridge 把網路內容標示為不可信、不讓模型改能執行指令或指揮 agent 的檔案，但模型寫的程式仍會被 `verify`、`check`（含建置腳本和測試）用你自己的權限執行。不能接受的專案請關掉上網。
 
 ## 接其他 server
 
@@ -301,7 +303,7 @@ note: parse_percent now returns Result ...
 ## 地端模型能做的事
 
 - 唯讀：`read_file`、`list_dir`、`grep`、`glob`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 和 `.llm-bridge/` 不能碰。
-- 不能改會在這台電腦執行指令的檔案：專案根目錄的 `.llm-bridge.toml`、`.mcp.json`、`.claude/`、`.codex/`、`.agents/`、`.vscode/`（可以讀）。有沒有開上網都一樣，這類修改交給雲端 agent。
+- 不能改會在這台電腦執行指令、或指揮你的 agent 的檔案（可以讀）：專案根目錄的 `.llm-bridge.toml`、`.mcp.json`、`.vscode/`；任何資料夾裡的 `.claude/`、`.codex/`、`.agents/`、`CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`AGENTS.override.md`、`GEMINI.md`。有沒有開上網都一樣，這類修改交給雲端 agent。
 - 設了 Exa 金鑰後，還可以搜尋和讀信任網站：見[上網搜尋](#上網搜尋選配)。
 - 唯讀查看相依套件原始碼：這幾個工具也接受 `dep:<套件>/<路徑>`（例如 `dep:windows-sys/src/lib.rs`），讓模型確認套件實際的 API，不用猜 module path。`list_dir` 的 `dep:` 會列出可用的套件；同一套件有多個版本時要寫 `dep:套件@版本`。範圍只有專案 `Cargo.lock` 列出、而且本機 `$CARGO_HOME/registry/src`（沒設就是 `~/.cargo`）裡已經有的 Rust registry 套件：git 與 path 依賴不列，沒 build 過的套件找不到，也不會下載。`dep:` 的搜尋不套用 `.gitignore`，`grep` 與 `glob` 超過 10 秒會中止並提示縮小範圍。寫入類工具碰到 `dep:` 一律拒絕。
 - 改檔：`edit_file`（精確 search/replace，`old_text` 必須只出現一次；保留 CRLF/LF 換行；也可以帶 `edits` 一次改同一個檔案的多個地方，依序套用、全有或全無）、`create_file`、`delete_file`（刪一個檔案）、`move_file`（搬移或改名一個檔案，目的地不能已存在，不會更新 import 或引用）。刪除與搬移只處理單一檔案，不處理目錄與符號連結，都能被 `revert_task` 還原。

@@ -17,6 +17,7 @@ pub fn guidance() -> String {
         "- **Do not delegate small edits.** A change of roughly 40 lines or less is cheaper to make yourself: writing the task, waiting and reading the report costs more than one `edit_file`. The best fit is one task with a clear interface, 300+ lines of output, or many repetitive tests.",
         "- **One task, not two.** Do not split test and implementation into two delegations (red, then green) unless you must inspect the failing state. Hand over both together.",
         "- **Keep for yourself** what no command can judge: finding out what the user wants, design decisions, how a screen compares with a mockup, behaviour across systems that no test here exercises, and the final review.",
+        "- **Files the local model cannot change:** `.llm-bridge.toml`, `.mcp.json` and `.vscode/` in the project root; `.claude/`, `.codex/`, `.agents/`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md` and `GEMINI.md` in any folder. Edit these yourself and leave them out of the task.",
         "- **Write the task so it needs no questions:** the goal, the definition of done, the decisions already made (error handling, names, interfaces other code relies on) and what not to touch. List the files or symbols you know in `files`; pass `verify` when the project has no default.",
         "- Size each task: pass `reasoning: \"low\"` for small, fully specified changes; keep the default (`medium`) otherwise; use `high` only for tricky logic. Avoid `none`. Leave `max_tool_calls` unset for anything that touches several files: the limit is 120 by default and a task that gets stuck is stopped early. Set 30 for a change in a single file.",
         "- If the result says `status: running`, wait without polling: run `llm-bridge wait <task_id>` as a background command, from the project directory. It prints the final report when the task ends. Delegated several independent tasks? Start them all first, then wait for all of them with one command: `llm-bridge wait <id1> <id2> ...`.",
@@ -116,6 +117,14 @@ pub fn remove_section(existing: &str) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guidance_names_every_file_the_local_model_cannot_change() {
+        let text = guidance();
+        for name in crate::sandbox::protected_names() {
+            assert!(text.contains(name), "{name}");
+        }
+    }
 
     #[test]
     fn upsert_creates_new() {
