@@ -54,6 +54,43 @@ verify = "cd mobile && flutter test"
 PATH = 'C:\Users\me\flutter\bin;${PATH}'   # single quotes: backslashes stay literal
 ```
 
+## Web search (optional)
+
+With an [Exa](https://exa.ai) API key the local model gets two more tools, so it can look up an error message or a library's documentation while it works:
+
+- `web_search`: searches the trusted sites and returns titles, addresses and short extracts.
+- `web_fetch`: reads one page of a trusted site from Exa's cache.
+
+```bash
+llm-bridge config --exa-key KEY         # "" clears it; note: a key on the command line stays in shell history
+llm-bridge config --show                # says whether a key is set, never the key
+```
+
+Restart any open Claude Code / Codex session afterwards. `bridge_status` shows `web search: on (Exa)`, or why it is off. Without a key nothing changes.
+
+**What leaves your computer.** llm-bridge contacts only Exa (`[web] base_url`), never the addresses the model names. Exa receives the search words (at most 300 characters) and the page addresses, with everything after `?` and `#` removed. The model is told to send only error messages, package names and API names, never code, paths or secrets, but that is an instruction to a model, not a guarantee. The report lists every query and address that was sent:
+
+```
+web: 1 search, 1 page
+  search: tokio spawn_blocking panic
+  fetch: https://docs.rs/tokio/latest/tokio/
+```
+
+**Trusted sites.** By default `doc.rust-lang.org`, `docs.rs`, `developer.mozilla.org`, `docs.python.org`, `nodejs.org`, `typescriptlang.org`, `react.dev`, `go.dev`, `learn.microsoft.com`, `stackoverflow.com` and `github.com`, including their subdomains. Pages must be `https`, and only pages Exa already has cached can be read. In the global config you can replace the list and change the limits:
+
+```toml
+[web]
+sites = ["docs.rs", "github.com/tokio-rs"]   # replaces the built-in list; [] turns web search off
+
+[limits]
+max_web_searches = 5   # per run of a task; 0 = no search tool
+max_web_fetches = 5    # per run of a task; 0 = no page tool
+```
+
+To turn it off for one project, put `web = false` in that project's `.llm-bridge.toml`. A project file cannot add a key or a site. Each run of a task counts its own searches and pages, so `continue_task` starts again from zero; a call refused locally (untrusted address, query too long) is not counted. Exa bills each request: at the default limits one task costs a few US cents at most, and Exa gives free credits every month (check [their pricing](https://exa.ai/pricing)).
+
+**The risk that stays.** Anyone can post on Stack Overflow and GitHub, and text there can try to steer the model (prompt injection). llm-bridge marks everything from the web as untrusted and keeps the model away from files that run commands, but code the model writes is still run by `verify` and `check` (build scripts and tests included) with your own permissions. Turn web search off for projects where that is not acceptable.
+
 ## Connecting other servers
 
 llm-bridge speaks the OpenAI-compatible API, so servers other than Strata work too. Choosing a server type in `llm-bridge config` applies that type's default address and decides whether `reasoning_effort` and `thinking_budget` are sent (see the next section). **Only Strata and Basalt have been tested**; the behavior of the other types is marked "untested" in the table.
@@ -264,6 +301,8 @@ These tips come from one measured session of 11 delegated tasks, in which the lo
 ## What the local model can do
 
 - Read only: `read_file`, `list_dir`, `grep`, `glob` (honors `.gitignore`, skips binary files), limited to files inside the project root; `.git/` and `.llm-bridge/` are off limits.
+- It cannot change files that run commands on this computer: `.llm-bridge.toml`, `.mcp.json`, `.claude/`, `.codex/`, `.agents/` and `.vscode/` in the project root (it can read them). This applies with or without web search; leave such changes to the cloud agent.
+- With an Exa key configured it can also search and read trusted sites: see [Web search](#web-search-optional).
 - Read dependency sources: these tools also accept `dep:<package>/<path>` (for example `dep:windows-sys/src/lib.rs`), so the model can confirm a package's real API instead of guessing module paths. `list_dir` on `dep:` lists the available packages; when a package has several versions, write `dep:package@version`. The scope is only Rust registry packages that are listed in the project's `Cargo.lock` and already present in `$CARGO_HOME/registry/src` (`~/.cargo` if unset): git and path dependencies are not listed, packages never built are not found, and nothing is downloaded. Searches under `dep:` ignore `.gitignore`, and a `grep` or `glob` running over 10 seconds is stopped with a hint to narrow the scope. All write tools refuse `dep:`.
 - Edit: `edit_file` (exact search/replace; `old_text` must occur exactly once; CRLF/LF line endings are preserved; it can also take `edits` to change several places in the same file at once, applied in order, all or nothing), `create_file`, `delete_file` (deletes one file), `move_file` (moves or renames one file; the destination must not exist; imports and references are not updated). Delete and move handle single files only, not directories or symlinks, and both can be undone with `revert_task`.
 - Checklist: `todo_write` (the model's own list of steps, replaced as a whole; it changes no files and verifies nothing).
