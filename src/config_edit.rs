@@ -80,6 +80,23 @@ pub fn apply_llm_edits(existing: Option<&str>, edits: &LlmEdits) -> Result<Strin
     Ok(format!("{bom}{}", keep_eol(body, doc.to_string())))
 }
 
+/// Write `[web] exa_api_key` (trimmed; blank clears it), leaving the rest as it is.
+pub fn apply_web_key(existing: Option<&str>, key: &str) -> Result<String, String> {
+    let original = existing.unwrap_or("");
+    let (bom, body) = match original.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", original),
+    };
+    let mut doc: DocumentMut = parse(body)?;
+    let table = doc
+        .entry("web")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or("\"web\" is not a table")?;
+    set_str(table, "exa_api_key", key.trim());
+    Ok(format!("{bom}{}", keep_eol(body, doc.to_string())))
+}
+
 /// Set a string key; an existing value keeps its surrounding whitespace and comment.
 fn set_str(table: &mut dyn TableLike, key: &str, text: &str) {
     let mut new = toml_edit::Value::from(text);
@@ -107,6 +124,19 @@ mod tests {
             server: Some(kind),
             ..LlmEdits::default()
         }
+    }
+
+    #[test]
+    fn web_key_is_written_beside_what_is_there() {
+        let old = "# mine\n[llm]\nmodel = \"m\" # keep\n";
+        let out = apply_web_key(Some(old), "  k-1 ").unwrap();
+        assert!(out.starts_with(old), "{out}");
+        assert!(out.contains("[web]\nexa_api_key = \"k-1\""), "{out}");
+        let cleared = apply_web_key(Some(&out), "").unwrap();
+        assert!(cleared.contains("exa_api_key = \"\""), "{cleared}");
+        let crlf = apply_web_key(Some("\u{feff}[llm]\r\nmodel = \"m\"\r\n"), "k").unwrap();
+        assert!(crlf.starts_with('\u{feff}'));
+        assert!(!crlf.replace("\r\n", "").contains('\n'), "{crlf:?}");
     }
 
     #[test]

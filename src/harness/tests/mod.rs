@@ -18,6 +18,7 @@ mod history;
 mod limits;
 mod run_check;
 mod todo;
+mod web;
 
 struct Env {
     proj: tempfile::TempDir,
@@ -57,6 +58,7 @@ fn input(e: &Env, verify: Option<&str>) -> TaskInput {
         timeout_secs: 60,
         resume: None,
         context_window: None,
+        web: None,
     }
 }
 
@@ -98,6 +100,8 @@ fn limits() -> Limits {
         max_verify_attempts: 3,
         max_check_calls: 6,
         max_questions: 1,
+        max_web_searches: 5,
+        max_web_fetches: 5,
         check_timeout_secs: 60,
         task_timeout_secs: 60,
         request_timeout_secs: 60,

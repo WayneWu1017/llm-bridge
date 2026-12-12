@@ -33,5 +33,15 @@ check_timeout_secs = 300    # one run_check; also capped by the time the task ha
 task_timeout_secs = 3600    # one run of a task; time spent queued behind other tasks does not count
 request_timeout_secs = 600  # give up when the model sends nothing for this long (answers stream, so long ones are fine)
 
+# max_web_searches = 5      # web_search calls per run of a task; 0 = no search tool
+# max_web_fetches = 5       # web_fetch calls per run of a task; 0 = no page tool
+
+# Web search for the local model (Exa, https://exa.ai). Off until a key is set:
+# llm-bridge config --exa-key <KEY>
+[web]
+# exa_api_key = ""
+# Trusted sites, "host" or "host/path"; subdomains count. Setting this replaces the built-in list.
+# sites = ["docs.rs", "doc.rust-lang.org", "github.com/tokio-rs"]
+
 [codegraph]
 command = ""   # "" = auto-detect, "off" = disable, or a full path to the codegraph launcher

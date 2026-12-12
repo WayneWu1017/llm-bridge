@@ -61,6 +61,27 @@ fn flags_write_the_file_and_show_reads_it_back() {
 }
 
 #[test]
+fn the_exa_key_is_saved_shown_as_set_and_cleared() {
+    let (_d, cfg) = tmp();
+    let out = run(&cfg, &["config", "--exa-key", "EXASECRET"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("saved:"), "{stdout}");
+    // Only the web setting changed: the model server is not contacted.
+    assert!(!stdout.contains("reachable"), "{stdout}");
+    assert!(!stdout.contains("EXASECRET") && !stderr.contains("EXASECRET"));
+    assert!(std::fs::read_to_string(&cfg).unwrap().contains("EXASECRET"));
+
+    let (stdout, _) = text(&run(&cfg, &["config", "--show"]));
+    assert!(stdout.contains("exa_api_key: set"), "{stdout}");
+    assert!(!stdout.contains("EXASECRET"), "{stdout}");
+
+    assert!(run(&cfg, &["config", "--exa-key", ""]).status.success());
+    let (stdout, _) = text(&run(&cfg, &["config", "--show"]));
+    assert!(stdout.contains("exa_api_key: not set"), "{stdout}");
+}
+
+#[test]
 fn unreachable_server_warns_but_keeps_the_values() {
     let (_d, cfg) = tmp();
     let out = run(&cfg, &["config", "--base-url", "http://127.0.0.1:9/v1"]);

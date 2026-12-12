@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::web::web_tool_defs;
 use crate::codegraph::{self, CodegraphClient};
 use crate::config::Limits;
 use crate::llm::{ChatBackend, ChatMessage, ChatOutcome, ChatRequest, StreamPhase};
 use crate::progress::{Phase, ProgressSink};
 use crate::prompt::{system_prompt, task_message};
-use crate::report::{RunStats, VerifyContext, compute_changes, render};
+use crate::report::{RunStats, VerifyContext, compute_changes, one_line, render};
 use crate::sandbox::Sandbox;
 use crate::store::{TaskRecorder, TaskStatus, TaskStore, now_secs};
 use crate::tools::truncate_output;
@@ -168,7 +169,7 @@ pub(super) struct Run {
     pub(super) rec: TaskRecorder,
     pub(super) codegraph: Option<Arc<CodegraphClient>>,
     log_path: PathBuf,
-    stats: RunStats,
+    pub(super) stats: RunStats,
     last_verify: Option<VerifyResult>,
     note: String,
     /// What the model says it finished and did not, asked for once when it is stopped.
@@ -277,6 +278,12 @@ impl Run {
         if self.codegraph.is_some() {
             tools.extend(codegraph::tool_defs());
         }
+        if input.web.is_some() {
+            tools.extend(web_tool_defs(
+                limits.max_web_searches > 0,
+                limits.max_web_fetches > 0,
+            ));
+        }
         let mut messages = match &input.resume {
             Some(r) => {
                 let mut m = r.history.clone();
@@ -288,6 +295,7 @@ impl Run {
                     self.codegraph.is_some(),
                     input.check.is_some(),
                     !input.deps.is_empty(),
+                    input.web.is_some(),
                 )),
                 ChatMessage::user(task_message(&input.task, &input.files)),
             ],
@@ -420,6 +428,19 @@ impl Run {
                         Some(text) => text,
                         None => return TaskStatus::Cancelled,
                     }
+                } else if matches!(call.function.name.as_str(), "web_search" | "web_fetch") {
+                    let name = &call.function.name;
+                    self.progress.update(|p| {
+                        p.phase = Phase::Tool(name.clone());
+                        p.last_tool = Some(name.clone());
+                    });
+                    let time_left = budget.saturating_sub(started.elapsed());
+                    let web = input.web.as_ref();
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return TaskStatus::Cancelled,
+                        r = self.web_call(name, &call.function.arguments, web, limits, time_left) => r,
+                    }
                 } else {
                     let label = tool_label(&call.function.name, &call.function.arguments);
                     self.progress.update(|p| {
@@ -441,6 +462,7 @@ impl Run {
                 // Acted on after the batch, so `finish` can still end the task.
                 if repeat == Repeat::Stop {
                     let args: String = call.function.arguments.chars().take(200).collect();
+                    let args = one_line(&args);
                     stuck = Some(format!("{} {args}", call.function.name));
                 }
                 logged.push(json!({

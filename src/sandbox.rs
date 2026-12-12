@@ -8,6 +8,17 @@ use crate::deps::{DepLookupError, DepRoots};
 /// llm-bridge's own folder in the project (task state, snapshots); off limits to the model.
 pub const BRIDGE_DIR: &str = ".llm-bridge";
 
+/// Files and folders in the project root whose content a tool on this computer runs as
+/// commands. The model may read them, never change them.
+const PROTECTED: [&str; 6] = [
+    ".llm-bridge.toml",
+    ".mcp.json",
+    ".claude",
+    ".codex",
+    ".agents",
+    ".vscode",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error("project root is not a git repository (no .git found)")]
@@ -20,6 +31,10 @@ pub enum SandboxError {
     BridgeDir,
     #[error("file or directory '{0}' does not exist")]
     NotFound(String),
+    #[error(
+        "'{0}' can run commands on this computer, so the local model may not change it; leave it and say what it needs in your finish summary"
+    )]
+    Protected(String),
     #[error("dependency sources are read-only")]
     DepReadOnly,
     #[error("{0}")]
@@ -137,6 +152,25 @@ impl Sandbox {
         }
         self.check(&full, rel)?;
         Ok(full)
+    }
+
+    /// Refuse to change a file that runs commands. `rel` is the path as given and `abs`
+    /// what it resolved to; both are checked, so a symbolic link cannot hide either side.
+    pub fn check_writable(&self, rel: &str, abs: &Path) -> Result<(), SandboxError> {
+        let skip = self.root.components().count();
+        let protected = |p: &Path| {
+            p.components().nth(skip).is_some_and(|c| {
+                // Windows also opens `name::$DATA`, `name.` and `name ` as `name`.
+                let name = c.as_os_str().to_string_lossy();
+                let name = name.split(':').next().unwrap_or_default();
+                let name = name.trim_end_matches(['.', ' ']);
+                PROTECTED.iter().any(|p| name.eq_ignore_ascii_case(p))
+            })
+        };
+        if protected(&self.lexical(rel)?) || protected(abs) {
+            return Err(SandboxError::Protected(rel.to_string()));
+        }
+        Ok(())
     }
 
     /// `/`-separated path relative to the root, for display.

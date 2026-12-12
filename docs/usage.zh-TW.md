@@ -54,6 +54,43 @@ verify = "cd mobile && flutter test"
 PATH = 'C:\Users\me\flutter\bin;${PATH}'   # 單引號：反斜線照字面
 ```
 
+## 上網搜尋（選配）
+
+設定 [Exa](https://exa.ai) 的 API 金鑰後，地端模型多兩個工具，做到一半可以查錯誤訊息或套件文件：
+
+- `web_search`：在信任網站裡搜尋，回標題、網址和摘要。
+- `web_fetch`：從 Exa 的快取讀信任網站的一個頁面。
+
+```bash
+llm-bridge config --exa-key KEY         # "" 清除；注意：寫在指令列的金鑰會留在 shell 歷史
+llm-bridge config --show                # 只顯示有沒有設定，不顯示金鑰
+```
+
+設定後要重開已經開著的 Claude Code / Codex。`bridge_status` 會顯示 `web search: on (Exa)`，沒開的話會顯示原因。沒設金鑰，行為和以前一樣。
+
+**哪些東西會離開你的電腦。** llm-bridge 只連 Exa（`[web] base_url`），不會去連模型給的網址。Exa 會收到搜尋字串（最多 300 字元）和頁面網址，網址的 `?`、`#` 後面會先去掉。提示詞要求模型只送錯誤訊息、套件名、API 名，不送程式碼、路徑、密鑰，但那是對模型的要求，不是保證。送出過的字串和網址全部列在回報裡：
+
+```
+web: 1 search, 1 page
+  search: tokio spawn_blocking panic
+  fetch: https://docs.rs/tokio/latest/tokio/
+```
+
+**信任網站。** 預設是 `doc.rust-lang.org`、`docs.rs`、`developer.mozilla.org`、`docs.python.org`、`nodejs.org`、`typescriptlang.org`、`react.dev`、`go.dev`、`learn.microsoft.com`、`stackoverflow.com`、`github.com`，含子網域。只能讀 `https`，而且只讀得到 Exa 已經快取的頁面。清單和上限可以在全域設定改：
+
+```toml
+[web]
+sites = ["docs.rs", "github.com/tokio-rs"]   # 取代預設清單；[] 等於關閉上網
+
+[limits]
+max_web_searches = 5   # 每次執行；0 = 沒有搜尋工具
+max_web_fetches = 5    # 每次執行；0 = 沒有讀網頁工具
+```
+
+只想關掉某個專案的上網，在該專案的 `.llm-bridge.toml` 寫 `web = false`。專案檔案不能新增金鑰或網站。次數按一次執行算，`continue_task` 重新從零起算；在本機就被擋掉的呼叫（網址不在清單、查詢太長）不算次數。Exa 按請求計費：用預設上限，一個任務最多幾美分，Exa 每月有免費額度（以[官方價格頁](https://exa.ai/pricing)為準）。
+
+**消不掉的風險。** Stack Overflow 和 GitHub 任何人都能發文，裡面的文字可能試圖操縱模型（prompt injection）。llm-bridge 把網路內容標示為不可信、不讓模型改能執行指令的檔案，但模型寫的程式仍會被 `verify`、`check`（含建置腳本和測試）用你自己的權限執行。不能接受的專案請關掉上網。
+
 ## 接其他 server
 
 llm-bridge 講的是 OpenAI 相容 API，Strata 以外的 server 也可以接：`llm-bridge config` 選 server 類型就會套用該類型的預設位址，並決定要不要送 `reasoning_effort` 和 `thinking_budget`（見下一節）。**只有 Strata 和 Basalt 是實測過的**；其他類型的行為都還沒測，表裡寫「待測」。
@@ -264,6 +301,8 @@ note: parse_percent now returns Result ...
 ## 地端模型能做的事
 
 - 唯讀：`read_file`、`list_dir`、`grep`、`glob`（遵守 `.gitignore`、略過二進位檔），只能存取專案根目錄內的檔案，`.git/` 和 `.llm-bridge/` 不能碰。
+- 不能改會在這台電腦執行指令的檔案：專案根目錄的 `.llm-bridge.toml`、`.mcp.json`、`.claude/`、`.codex/`、`.agents/`、`.vscode/`（可以讀）。有沒有開上網都一樣，這類修改交給雲端 agent。
+- 設了 Exa 金鑰後，還可以搜尋和讀信任網站：見[上網搜尋](#上網搜尋選配)。
 - 唯讀查看相依套件原始碼：這幾個工具也接受 `dep:<套件>/<路徑>`（例如 `dep:windows-sys/src/lib.rs`），讓模型確認套件實際的 API，不用猜 module path。`list_dir` 的 `dep:` 會列出可用的套件；同一套件有多個版本時要寫 `dep:套件@版本`。範圍只有專案 `Cargo.lock` 列出、而且本機 `$CARGO_HOME/registry/src`（沒設就是 `~/.cargo`）裡已經有的 Rust registry 套件：git 與 path 依賴不列，沒 build 過的套件找不到，也不會下載。`dep:` 的搜尋不套用 `.gitignore`，`grep` 與 `glob` 超過 10 秒會中止並提示縮小範圍。寫入類工具碰到 `dep:` 一律拒絕。
 - 改檔：`edit_file`（精確 search/replace，`old_text` 必須只出現一次；保留 CRLF/LF 換行；也可以帶 `edits` 一次改同一個檔案的多個地方，依序套用、全有或全無）、`create_file`、`delete_file`（刪一個檔案）、`move_file`（搬移或改名一個檔案，目的地不能已存在，不會更新 import 或引用）。刪除與搬移只處理單一檔案，不處理目錄與符號連結，都能被 `revert_task` 還原。
 - 清單：`todo_write`（模型自己的步驟清單，整份取代；不改檔案，也不會替它驗證）。

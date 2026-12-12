@@ -106,6 +106,14 @@ impl TaskManager {
         &self.inner.config.llm
     }
 
+    /// One line for `bridge_status`: can tasks search the web, and if not, why.
+    pub fn web_line(&self) -> String {
+        match crate::web::off_reason(&self.inner.config.web, &self.inner.config.limits) {
+            None => "web search: on (Exa)".into(),
+            Some(why) => format!("web search: off ({why})"),
+        }
+    }
+
     /// Change how long a stale heartbeat is watched before a task counts as dead (tests).
     pub fn with_stale_confirm(mut self, confirm: Duration) -> Self {
         Arc::get_mut(&mut self.inner)

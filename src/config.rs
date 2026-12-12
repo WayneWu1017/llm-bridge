@@ -13,6 +13,45 @@ pub struct Config {
     pub llm: LlmConfig,
     pub limits: Limits,
     pub codegraph: CodegraphConfig,
+    pub web: WebConfig,
+}
+
+/// `[web]`: the local model's search tools. Global only, so a project cannot add a key or a site.
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Empty = the tools are not offered.
+    pub exa_api_key: String,
+    /// Trusted sites (`host` or `host/path`); not set = the built-in list, empty = web off.
+    pub sites: Option<Vec<String>>,
+    /// The only address the web tools contact.
+    pub base_url: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig {
+            exa_api_key: String::new(),
+            sites: None,
+            base_url: "https://api.exa.ai".into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for WebConfig {
+    /// The key is only shown as set / not set.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = if self.exa_api_key.is_empty() {
+            "not set"
+        } else {
+            "set"
+        };
+        f.debug_struct("WebConfig")
+            .field("exa_api_key", &key)
+            .field("sites", &self.sites)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +137,10 @@ pub struct Limits {
     pub max_check_calls: u32,
     /// How often one task may pause to ask the cloud agent with `ask_cloud`; 0 = never.
     pub max_questions: u32,
+    /// Searches one run may send with `web_search`; 0 = the tool is not offered.
+    pub max_web_searches: u32,
+    /// Pages one run may read with `web_fetch`; 0 = the tool is not offered.
+    pub max_web_fetches: u32,
     /// Timeout of one `run_check` (also capped by the time the task has left).
     pub check_timeout_secs: u64,
     pub task_timeout_secs: u64,
@@ -135,6 +178,8 @@ impl Default for Limits {
             max_verify_attempts: 3,
             max_check_calls: 6,
             max_questions: 1,
+            max_web_searches: 5,
+            max_web_fetches: 5,
             check_timeout_secs: 300,
             task_timeout_secs: 3600,
             request_timeout_secs: 600,
@@ -162,6 +207,8 @@ pub struct ProjectConfig {
     pub check: Option<String>,
     /// Extra environment for the verify command; `${NAME}` expands from llm-bridge's own env.
     pub env: BTreeMap<String, String>,
+    /// `false` = no web tools for tasks in this project.
+    pub web: Option<bool>,
 }
 
 impl ProjectConfig {
@@ -208,6 +255,29 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_defaults_have_no_key_and_five_of_each() {
+        let c = Config::default();
+        assert_eq!(c.web.exa_api_key, "");
+        assert_eq!(c.web.sites, None);
+        assert_eq!(c.web.base_url, "https://api.exa.ai");
+        assert_eq!(c.limits.max_web_searches, 5);
+        assert_eq!(c.limits.max_web_fetches, 5);
+        assert_eq!(ProjectConfig::default().web, None);
+    }
+
+    #[test]
+    fn web_settings_are_read_and_the_key_is_never_printed() {
+        let c: Config =
+            toml::from_str("[web]\nexa_api_key = \"k-secret\"\nsites = [\"docs.rs\"]\n").unwrap();
+        assert_eq!(c.web.exa_api_key, "k-secret");
+        assert_eq!(c.web.sites, Some(vec!["docs.rs".to_string()]));
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("k-secret"), "{shown}");
+        let p: ProjectConfig = toml::from_str("web = false").unwrap();
+        assert_eq!(p.web, Some(false));
+    }
 
     #[test]
     fn defaults_when_file_missing() {

@@ -20,3 +20,4 @@ pub mod tools;
 pub mod verify;
 pub mod version;
 pub mod wait;
+pub mod web;
